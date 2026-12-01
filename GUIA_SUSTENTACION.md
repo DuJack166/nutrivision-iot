@@ -170,7 +170,7 @@ Antes las podridas se partían "a ciegas" por la mediana y un banano con 51 % qu
 Si peso ≤ 10 g                                    → ESPERA       (LED azul)
 Si gas < 1500  Y manchas < 15 %                   → FRESCA       (LED verde,    1 pitido 1200 Hz)
 Si gas < 2500  Y manchas < 35 % (banano: 52 %)    → MADURA       (LED amarillo, 2 pitidos 1500 Hz)
-En otro caso                                      → SOBREMADURA  (LED rojo,     3 pitidos 2000 Hz + Telegram)
+En otro caso                                      → SOBREMADURA  (LED rojo,     2 pitidos 2000 Hz una sola vez + Telegram)
 ```
 
 **¿Por qué "Y"?** Basta con que **un** indicador supere su límite para subir el nivel de alerta. Es un criterio **conservador**: preferimos avisar de más que de menos.
@@ -206,7 +206,7 @@ Es una **estimación de la porción**, no una medición química.
 | `diagnosticar_estado_solo_vision` | Estado usando solo manchas (para mostrar cuánto aporta la cámara sola). |
 | `estimar_nutricion` | Calorías y azúcares de la porción. |
 | `predecir_fruta` | Pasa las 44 características por la red y devuelve fruta + probabilidades. |
-| `wokwi_conectado` | `CONECTADO` si el ESP32 sincronizó hace menos de 6 s. |
+| `wokwi_conectado` | `CONECTADO` si el ESP32 sincronizó hace menos de 10 s (el ESP32 envía cada 3 s). |
 | `comandos_vigentes` | Borra comandos con más de 10 s sin entregar, para que el ESP32 no haga una tara "sorpresa" al reconectarse. |
 | `simular_lectura_laboratorio` | Genera peso y gas simulados en el Modo Laboratorio. |
 | `registrar_lectura` | Guarda la lectura actual y la agrega al historial de las gráficas. |
@@ -235,7 +235,7 @@ Es una **estimación de la porción**, no una medición química.
 
 ## 8. Comunicación Wokwi ↔ Flask (HTTP REST)
 
-Cada **1,5 s** el ESP32 hace un `POST` con su telemetría y el servidor responde con lo que la visión artificial sabe y con los comandos pendientes:
+Cada **3 s** el ESP32 hace un `POST` con su telemetría y el servidor responde con lo que la visión artificial sabe y con los comandos pendientes:
 
 ```
 ESP32  ──POST /api/esp32/sincronizar──►  Servidor Flask
@@ -267,15 +267,15 @@ ESP32  ◄────────── respuesta ─────────�
 | **2N2222 + 1 kΩ** para el buzzer | El GPIO solo aporta la corriente de base; la del buzzer la da la fuente. |
 | **HX711** | La celda entrega milivoltios; el HX711 amplifica (×128) y convierte con 24 bits. |
 | **Promedio de 5 muestras** | Atenúa ruido y vibraciones de la báscula. |
-| **`millis()`** en vez de `delay()` | El loop nunca se detiene: sensores cada 500 ms, sincronización cada 1500 ms, buzzer y LED sin bloquear. |
+| **`millis()`** en vez de `delay()` | El loop nunca se detiene: sensores cada 500 ms, sincronización cada 3000 ms (timeout HTTP de 4 s), buzzer y LED sin bloquear. |
 | Bandera **`alertaEnviada`** | Antispam: una sola alerta a Telegram por evento. Se reinicia al retirar la fruta o con el comando remoto. |
 | `struct EstadoSistema` | Todas las variables globales ordenadas en un solo lugar. |
-| Clientes HTTP `static` | Reutilizan la conexión TLS; abrir una nueva cada 1,5 s bloquearía ~1 s. |
+| Clientes HTTP `static` | Reutilizan la conexión TLS; abrir una nueva en cada envío bloquearía ~1 s. |
 
 ### `loop()`: seis funciones, una responsabilidad cada una
 1. `leerComandosSerial()`: respaldo manual: `1` Manzana, `2` Banano, `3` Naranja o `{"fruta":"Banano","manchas":40}`.
 2. `leerSensores()`: peso y gas cada 500 ms.
-3. `sincronizarConServidor()`: POST cada 1,5 s y aplica la visión y los comandos.
+3. `sincronizarConServidor()`: POST cada 3 s, aplica la visión y los comandos e imprime `[HTTP] OK -> Peso | Gas | Fruta`.
 4. `calcularNutrientesYEstado()`: calorías, azúcares, estado, pitidos y alerta.
 5. `controlarActuadores()`: LED, buzzer y envío de la alerta pendiente (Telegram + serial).
 6. `actualizarPantallaOLED()`: fruta, peso, gas, manchas, kcal, azúcar y estado.

@@ -46,7 +46,7 @@ ARCHIVO_METRICAS = CARPETA_PROYECTO / "metricas_modelo.json"
 MODO_WOKWI = "WOKWI"
 MODO_LABORATORIO = "LABORATORIO"
 
-SEGUNDOS_TIMEOUT_WOKWI = 6         # sin sincronizar en 6 s -> DESCONECTADO
+SEGUNDOS_TIMEOUT_WOKWI = 10        # sin sincronizar en 10 s -> DESCONECTADO (ESP32 envía cada 3 s)
 SEGUNDOS_VIGENCIA_COMANDO = 10     # un comando no entregado en 10 s caduca
 SEGUNDOS_ENTRE_LECTURAS_LAB = 1.0  # una lectura simulada por segundo
 TAMANO_HISTORIAL = 120             # puntos guardados para las gráficas
@@ -152,7 +152,7 @@ def predecir_fruta(caracteristicas):
 
 
 def wokwi_conectado():
-    """CONECTADO si el ESP32 sincronizó hace menos de 6 segundos."""
+    """CONECTADO si el ESP32 sincronizó hace menos de 10 segundos."""
     segundos = time.time() - estado_sistema["ultima_sincronizacion_wokwi"]
     return segundos < SEGUNDOS_TIMEOUT_WOKWI
 

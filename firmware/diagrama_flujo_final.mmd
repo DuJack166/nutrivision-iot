@@ -21,7 +21,7 @@ flowchart TD
         L2{¿Pasaron 500 ms?} -- Sí --> L3[leerSensores: peso promedio de 5 muestras + gas ADC y voltaje]
         L2 -- No --> L4
         L3 --> L4
-        L4{¿Pasaron 1500 ms y hay Wi-Fi?} -- Sí --> L5[POST /api/esp32/sincronizar<br/>envía peso_gramos, gas_adc, voltaje_adc,<br/>estado_esp32, alerta_enviada]
+        L4{¿Pasaron 3000 ms y hay Wi-Fi?} -- Sí --> L5[POST /api/esp32/sincronizar<br/>envía peso_gramos, gas_adc, voltaje_adc,<br/>estado_esp32, alerta_enviada]
         L4 -- No --> L8
         L5 --> L6[Recibe fruta, porcentaje_manchas y comandos]
         L6 --> L7[Ejecuta comandos remotos:<br/>tara, buzzer, probar_led, reiniciar_alerta]

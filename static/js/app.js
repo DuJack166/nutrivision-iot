@@ -20,7 +20,7 @@ const INTERVALO_CONSULTA_MS = 1000;
 const SONIDOS_BUZZER = {
   FRESCA:      { frecuenciaHz: 1200, pitidos: 1, duracionMs: 160 },
   MADURA:      { frecuenciaHz: 1500, pitidos: 2, duracionMs: 160 },
-  SOBREMADURA: { frecuenciaHz: 2000, pitidos: 3, duracionMs: 220 },
+  SOBREMADURA: { frecuenciaHz: 2000, pitidos: 2, duracionMs: 160 },
   PRUEBA:      { frecuenciaHz: 2000, pitidos: 1, duracionMs: 500 },
 };
 const CLAVE_AUDIO_GUARDADA = "nutrivision_audio_activo";

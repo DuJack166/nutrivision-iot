@@ -12,7 +12,7 @@
  *  ¿Qué hace?
  *    1. Pesa la fruta (celda de carga + HX711) y lee el gas (MQ-135, en Wokwi
  *       un potenciómetro en GPIO34).
- *    2. Cada 1,5 s envía la telemetría al servidor Flask por HTTP REST
+ *    2. Cada 3 s envía la telemetría al servidor Flask por HTTP REST
  *       (POST /api/esp32/sincronizar) y recibe la fruta reconocida por la
  *       red neuronal, el % de manchas y los comandos remotos.
  *    3. Calcula calorías, azúcares y el estado (FRESCA / MADURA / SOBREMADURA)
@@ -103,10 +103,13 @@ constexpr float UMBRAL_MANCHAS_MADURA_BANANO = 52.0f;
 
 // Tiempos no bloqueantes con millis(): el loop nunca se detiene esperando.
 constexpr unsigned long INTERVALO_SENSORES_MS = 500;
-constexpr unsigned long INTERVALO_SINCRONIZACION_MS = 1500;
+// Sincronizar cada 3 s (no cada 1,5 s): HTTPS hacia Render tarda en Wokwi y,
+// con envíos tan seguidos, aparecían errores -1. Entre envíos, sensores y OLED
+// siguen actualizándose cada 500 ms.
+constexpr unsigned long INTERVALO_SINCRONIZACION_MS = 3000;
 constexpr unsigned long INTERVALO_REINTENTO_WIFI_MS = 10000;
 constexpr unsigned long TIEMPO_MAXIMO_CONEXION_WIFI_MS = 10000;
-constexpr uint16_t TIEMPO_ESPERA_HTTP_MS = 4000;
+constexpr uint16_t TIEMPO_ESPERA_HTTP_MS = 4000;  // http.setTimeout(4000)
 constexpr unsigned long DURACION_PRUEBA_LED_MS = 2000;
 
 // Sonidos del buzzer: mismas frecuencias que usa la interfaz web.
@@ -115,7 +118,6 @@ constexpr uint16_t FRECUENCIA_MADURA_HZ = 1500;
 constexpr uint16_t FRECUENCIA_SOBREMADURA_HZ = 2000;
 constexpr uint16_t FRECUENCIA_PRUEBA_HZ = 2000;
 constexpr uint16_t DURACION_PITIDO_CORTO_MS = 160;
-constexpr uint16_t DURACION_PITIDO_ALARMA_MS = 220;
 constexpr uint16_t DURACION_PITIDO_PRUEBA_MS = 500;
 constexpr uint16_t PAUSA_ENTRE_PITIDOS_MS = 90;
 
@@ -266,7 +268,9 @@ void iniciarPitidosDeEstado(EstadoFruta estadoFruta) {
   switch (estadoFruta) {
     case EstadoFruta::Fresca: iniciarPitidos(FRECUENCIA_FRESCA_HZ, 1, DURACION_PITIDO_CORTO_MS); break;
     case EstadoFruta::Madura: iniciarPitidos(FRECUENCIA_MADURA_HZ, 2, DURACION_PITIDO_CORTO_MS); break;
-    case EstadoFruta::Sobremadura: iniciarPitidos(FRECUENCIA_SOBREMADURA_HZ, 3, DURACION_PITIDO_ALARMA_MS); break;
+    // Solo 2 pitidos cortos al ENTRAR en SOBREMADURA (no una alarma continua),
+    // para no interrumpir la exposición. El aviso fuerte es el LED rojo + Telegram.
+    case EstadoFruta::Sobremadura: iniciarPitidos(FRECUENCIA_SOBREMADURA_HZ, 2, DURACION_PITIDO_CORTO_MS); break;
     default: break;
   }
 }
@@ -441,7 +445,7 @@ void leerSensores() {
   estado.voltajeAdc = estado.gasAdc * VOLTAJE_REFERENCIA_ADC / VALOR_MAXIMO_ADC;
 }
 
-/** Cada 1,5 s: POST con la telemetría; aplica la visión y los comandos. */
+/** Cada 3 s: POST con la telemetría; aplica la visión y los comandos. */
 void sincronizarConServidor() {
   mantenerWifi();
   if (!estado.servidorConfigurado || WiFi.status() != WL_CONNECTED) {
@@ -463,7 +467,7 @@ void sincronizarConServidor() {
   // HTTPS hacia Render: setInsecure() omite la verificación del certificado
   // (aceptable en un prototipo académico; en producción se fija el CA raíz).
   // Los clientes son "static" para REUTILIZAR la conexión (keep-alive): abrir
-  // una sesión TLS nueva cada 1,5 s bloquearía el ESP32 cerca de 1 s.
+  // una sesión TLS nueva cada 3 s bloquearía el ESP32 cerca de 1 s.
   static WiFiClientSecure clienteSeguro;
   static WiFiClient clientePlano;
   HTTPClient peticion;
@@ -495,7 +499,7 @@ void sincronizarConServidor() {
   }
 
   // Solo se aplica la visión del servidor cuando CAMBIA: así una fruta
-  // elegida a mano por el serial no se sobrescribe cada 1,5 s.
+  // elegida a mano por el serial no se sobrescribe en cada sincronización.
   const String frutaServidor = respuesta["fruta"] | "Ninguna";
   const float manchasServidor = respuesta["porcentaje_manchas"] | 0.0f;
   const bool visionNueva = frutaServidor != estado.ultimaFrutaServidor
@@ -505,6 +509,10 @@ void sincronizarConServidor() {
   }
   estado.ultimaFrutaServidor = frutaServidor;
   estado.ultimasManchasServidor = manchasServidor;
+
+  // Confirmación corta: Wokwi y Render están conectados.
+  Serial.printf("[HTTP] OK -> Peso: %.0fg | Gas: %u | Fruta: %s\n",
+                estado.pesoGramos, estado.gasAdc, estado.frutaDetectada.c_str());
 
   for (JsonVariant comando : respuesta["comandos"].as<JsonArray>()) {
     ejecutarComandoRemoto(comando.as<String>());
@@ -530,6 +538,8 @@ void calcularNutrientesYEstado() {
   estado.estadoActual = clasificarEstado(
       estado.pesoGramos, estado.gasAdc, estado.porcentajeManchas, estado.frutaDetectada);
 
+  // Los pitidos suenan UNA sola vez, en el instante en que cambia el estado
+  // (p. ej. estadoAnterior != SOBREMADURA y estadoActual == SOBREMADURA).
   if (estado.estadoActual != estado.estadoAnterior) {
     iniciarPitidosDeEstado(estado.estadoActual);
     Serial.printf("[Estado] %s -> %s\n", nombreEstado(estado.estadoAnterior), nombreEstado(estado.estadoActual));
