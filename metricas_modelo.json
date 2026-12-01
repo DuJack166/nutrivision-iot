@@ -1,0 +1,182 @@
+{
+  "fecha_entrenamiento": "2026-11-30T22:46:54",
+  "modelo": "MLPClassifier (scikit-learn)",
+  "arquitectura": {
+    "entradas": 44,
+    "capas_ocultas": [
+      64,
+      32
+    ],
+    "salidas": 3,
+    "activacion": "relu",
+    "epocas": 45
+  },
+  "datos": {
+    "ruta_entrenamiento": "dataset_crudo/dataset/train",
+    "ruta_prueba": "static/dataset (15 por fruta y estado; test de Kaggle, completado con train solo donde test no alcanzó)",
+    "fotos_entrenamiento": 2400,
+    "fotos_prueba": 135,
+    "fotos_descartadas_entrenamiento": 45,
+    "fotos_train_excluidas_por_fuga": 893,
+    "fotos_train_excluidas_por_gemela_visual": 168,
+    "nota_fuga": "Kaggle separó train/test después del aumento de datos; se excluyeron de train todas las variantes de las 135 fotos de prueba y las fotos visualmente idénticas con otro nombre."
+  },
+  "exactitud": 0.9037,
+  "por_fruta": {
+    "Manzana": {
+      "precision": 0.8723,
+      "recall": 0.9111,
+      "f1": 0.8913,
+      "soporte": 45
+    },
+    "Banano": {
+      "precision": 0.8824,
+      "recall": 1.0,
+      "f1": 0.9375,
+      "soporte": 45
+    },
+    "Naranja": {
+      "precision": 0.973,
+      "recall": 0.8,
+      "f1": 0.878,
+      "soporte": 45
+    }
+  },
+  "exactitud_por_estado": {
+    "FRESCA": 0.9778,
+    "MADURA": 0.9556,
+    "SOBREMADURA": 0.7778
+  },
+  "matriz_confusion": {
+    "etiquetas": [
+      "Manzana",
+      "Banano",
+      "Naranja"
+    ],
+    "valores": [
+      [
+        41,
+        3,
+        1
+      ],
+      [
+        0,
+        45,
+        0
+      ],
+      [
+        6,
+        3,
+        36
+      ]
+    ]
+  },
+  "errores": [
+    {
+      "fruta_real": "Manzana",
+      "fruta_predicha": "Banano",
+      "estado_real": "FRESCA"
+    },
+    {
+      "fruta_real": "Manzana",
+      "fruta_predicha": "Banano",
+      "estado_real": "SOBREMADURA"
+    },
+    {
+      "fruta_real": "Manzana",
+      "fruta_predicha": "Naranja",
+      "estado_real": "SOBREMADURA"
+    },
+    {
+      "fruta_real": "Manzana",
+      "fruta_predicha": "Banano",
+      "estado_real": "SOBREMADURA"
+    },
+    {
+      "fruta_real": "Naranja",
+      "fruta_predicha": "Manzana",
+      "estado_real": "MADURA"
+    },
+    {
+      "fruta_real": "Naranja",
+      "fruta_predicha": "Manzana",
+      "estado_real": "MADURA"
+    },
+    {
+      "fruta_real": "Naranja",
+      "fruta_predicha": "Manzana",
+      "estado_real": "SOBREMADURA"
+    },
+    {
+      "fruta_real": "Naranja",
+      "fruta_predicha": "Manzana",
+      "estado_real": "SOBREMADURA"
+    },
+    {
+      "fruta_real": "Naranja",
+      "fruta_predicha": "Manzana",
+      "estado_real": "SOBREMADURA"
+    },
+    {
+      "fruta_real": "Naranja",
+      "fruta_predicha": "Banano",
+      "estado_real": "SOBREMADURA"
+    },
+    {
+      "fruta_real": "Naranja",
+      "fruta_predicha": "Banano",
+      "estado_real": "SOBREMADURA"
+    },
+    {
+      "fruta_real": "Naranja",
+      "fruta_predicha": "Manzana",
+      "estado_real": "SOBREMADURA"
+    },
+    {
+      "fruta_real": "Naranja",
+      "fruta_predicha": "Banano",
+      "estado_real": "SOBREMADURA"
+    }
+  ],
+  "estado": {
+    "exactitud_solo_vision": 0.9926,
+    "exactitud_fusion_gas": 1.0,
+    "exactitud_solo_vision_por_fruta_predicha": {
+      "Manzana": 1.0,
+      "Banano": 0.9804,
+      "Naranja": 1.0
+    },
+    "matriz_solo_vision": {
+      "etiquetas": [
+        "FRESCA",
+        "MADURA",
+        "SOBREMADURA"
+      ],
+      "valores": [
+        [
+          45,
+          0,
+          0
+        ],
+        [
+          0,
+          45,
+          0
+        ],
+        [
+          0,
+          1,
+          44
+        ]
+      ]
+    },
+    "errores": [
+      {
+        "fruta_real": "Naranja",
+        "estado_real": "SOBREMADURA",
+        "estado_solo_vision": "MADURA",
+        "porcentaje_manchas": 50.94
+      }
+    ]
+  }
+}

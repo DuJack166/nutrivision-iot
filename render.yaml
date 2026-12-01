@@ -1,0 +1,12 @@
+# Blueprint de Render: crea el servicio web gratis con un clic
+# (Render > New > Blueprint > seleccionar este repositorio).
+services:
+  - type: web
+    name: nutrivision-iot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # Un solo proceso: el estado del sistema vive en memoria y debe ser
+    # compartido por el navegador y el ESP32.
+    startCommand: gunicorn --workers 1 --threads 4 app:app
+    healthCheckPath: /api/metricas

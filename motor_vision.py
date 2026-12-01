@@ -1,0 +1,506 @@
+"""
+motor_vision.py - Motor de visión artificial de NutriVision IoT.
+
+¿Qué hace este archivo?
+    Recibe una foto de una fruta sobre fondo claro y devuelve:
+      1. La máscara de la fruta (qué píxeles son fruta y cuáles son fondo).
+      2. El porcentaje real de manchas (zonas marrones u oscuras de deterioro).
+      3. Un vector de características numéricas e interpretables para la red neuronal.
+      4. Una imagen anotada en base64 (contorno verde + manchas en rojo) para la web.
+
+¿Por qué usamos el espacio de color HSV y no RGB?
+    En HSV el color se separa en:
+      H (Matiz)       -> "qué color es" (rojo, amarillo, naranja...).
+      S (Saturación)  -> "qué tan intenso es el color".
+      V (Brillo)      -> "qué tan claro u oscuro es".
+    Así es fácil decir "el fondo blanco tiene poca saturación y mucho brillo"
+    o "una mancha es oscura (V bajo) o marrón (H anaranjado con V medio)".
+    En RGB esas reglas serían mucho más difíciles de escribir y explicar.
+
+Nota: en OpenCV el matiz H va de 0 a 179 (no de 0 a 360) y S y V de 0 a 255.
+"""
+
+import base64
+
+import cv2
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Constantes de configuración (con nombre para poder explicarlas y ajustarlas)
+# ---------------------------------------------------------------------------
+
+# Segmentación: un píxel es "fruta" si cumple al menos una de estas reglas:
+#   - Tiene color (saturación alta).
+#   - Es más oscuro que el fondo (el brillo del fondo se mide en los bordes).
+#   - Tiene textura (rugosidad): el fondo es liso, la cáscara y el moho no.
+SATURACION_MINIMA_FRUTA = 40
+# 60 y no menos: las sombras suaves que deja la fruta sobre el fondo son
+# apenas un poco más oscuras que él y no deben contarse como fruta.
+DIFERENCIA_BRILLO_CON_FONDO = 60
+DESVIACION_MINIMA_TEXTURA = 10
+TAMANO_VENTANA_TEXTURA = 7
+
+# Un contorno se considera fruta solo si ocupa al menos este % de la imagen.
+# Así ignoramos pequeñas sombras, ruido o bordes de la captura de pantalla.
+AREA_MINIMA_CONTORNO = 0.02
+
+# Detección de manchas (deterioro) dentro de la fruta:
+#   - Píxel oscuro: brillo muy bajo, típico de zonas podridas o moho oscuro.
+#   - Píxel marrón: matiz anaranjado-amarillo con saturación y brillo medio
+#     (el marrón es un naranja "apagado").
+BRILLO_MAXIMO_MANCHA_OSCURA = 90
+# Una zona oscura solo cuenta como mancha si NO es un color intenso: la sombra
+# de una manzana roja oscura es oscura pero muy saturada (es color sano).
+SATURACION_MAXIMA_MANCHA_OSCURA = 150
+# Por debajo de este brillo es casi negro: siempre es podredumbre.
+BRILLO_NEGRO_ABSOLUTO = 45
+MATIZ_MINIMO_MARRON = 5
+MATIZ_MAXIMO_MARRON = 22  # más allá es amarillo/verde-oliva (cáscara sana)
+SATURACION_MINIMA_MARRON = 50
+BRILLO_MAXIMO_MARRON = 170
+#   - Moho: zonas blanquecinas o gris-azuladas (poco color, brillo medio-alto)
+#     y RUGOSAS que aparecen DENTRO de la fruta (típicas de naranjas podridas).
+#     La rugosidad evita confundir moho con reflejos de luz, que son lisos.
+SATURACION_MAXIMA_MOHO = 45
+BRILLO_MINIMO_MOHO = 120
+#   - Pudrición profunda (hueco negro): un "núcleo" muy oscuro EN EL INTERIOR
+#     de la fruta y el halo marrón oscuro que lo rodea. Se mide RELATIVO al
+#     brillo típico de la propia fruta (su mediana), así funciona igual con
+#     buena o mala iluminación.
+BRILLO_MAXIMO_NUCLEO_NEGRO = 50       # núcleo: casi negro en valor absoluto...
+FACTOR_BRILLO_NUCLEO_PODRIDO = 0.35   # ...o más oscuro que el 35 % del brillo típico
+FACTOR_BRILLO_HALO_PODRIDO = 0.80     # halo: más oscuro que el 80 % del brillo típico
+EROSION_BORDE_FRUTA = 15              # px: ignora el borde (sombras del contorno y tallo)
+AREA_MINIMA_NUCLEO_PODRIDO = 0.005    # el núcleo debe ocupar >= 0,5 % de la fruta
+
+# Muchas fotos de Kaggle están rotadas y tienen esquinas de relleno NEGRO puro.
+# Las zonas casi negras que tocan el borde de la imagen son fondo, no fruta.
+BRILLO_MAXIMO_RELLENO_NEGRO = 20
+
+# Número de "cajones" (bins) de cada histograma de color.
+BINS_MATIZ = 18
+BINS_SATURACION = 8
+BINS_BRILLO = 8
+
+# Tamaño de trabajo: reducimos la imagen para que el análisis sea rápido
+# y para que todas las fotos se procesen a una escala parecida.
+LADO_MAXIMO_ANALISIS = 400
+
+
+# ---------------------------------------------------------------------------
+# 1. Carga de la imagen
+# ---------------------------------------------------------------------------
+
+def cargar_imagen_bgr(origen):
+    """
+    Carga una imagen desde una ruta (str) o desde bytes (foto subida por la web)
+    y la devuelve en formato BGR (el formato nativo de OpenCV).
+
+    Si la imagen trae canal de transparencia (alfa), la "pegamos" sobre un
+    fondo blanco. Lo hacemos porque las fotos del dataset son PNG con alfa y,
+    sin este paso, las zonas transparentes podrían verse negras y confundirse
+    con manchas.
+    """
+    if isinstance(origen, (bytes, bytearray)):
+        arreglo_bytes = np.frombuffer(origen, dtype=np.uint8)
+        imagen = cv2.imdecode(arreglo_bytes, cv2.IMREAD_UNCHANGED)
+    else:
+        imagen = cv2.imread(str(origen), cv2.IMREAD_UNCHANGED)
+
+    if imagen is None:
+        raise ValueError("No se pudo leer la imagen (archivo dañado o formato no soportado).")
+
+    if imagen.ndim == 2:  # imagen en escala de grises
+        imagen = cv2.cvtColor(imagen, cv2.COLOR_GRAY2BGR)
+    elif imagen.shape[2] == 4:  # imagen con canal alfa
+        color = imagen[:, :, :3].astype(np.float32)
+        alfa = imagen[:, :, 3:4].astype(np.float32) / 255.0
+        fondo_blanco = np.full_like(color, 255.0)
+        imagen = (color * alfa + fondo_blanco * (1.0 - alfa)).astype(np.uint8)
+
+    return imagen
+
+
+def redimensionar_para_analisis(imagen, lado_maximo=LADO_MAXIMO_ANALISIS):
+    """Reduce la imagen (sin deformarla) si su lado mayor supera `lado_maximo`."""
+    alto, ancho = imagen.shape[:2]
+    escala = lado_maximo / max(alto, ancho)
+    if escala >= 1.0:
+        return imagen
+    nuevo_tamano = (int(ancho * escala), int(alto * escala))
+    return cv2.resize(imagen, nuevo_tamano, interpolation=cv2.INTER_AREA)
+
+
+# ---------------------------------------------------------------------------
+# 2. Segmentación: separar la fruta del fondo
+# ---------------------------------------------------------------------------
+
+def eliminar_relleno_negro(mascara, brillo):
+    """
+    Quita de la máscara las regiones casi negras conectadas al borde.
+
+    ¿Por qué? Al rotar la foto (aumento de datos de Kaggle) quedan triángulos
+    negros en las esquinas. Son oscuros, así que la regla "oscuro = fruta" los
+    tomaría como fruta y además como manchas. Una mancha real está DENTRO de
+    la fruta y no toca el borde de la imagen.
+    """
+    casi_negro = np.where(brillo <= BRILLO_MAXIMO_RELLENO_NEGRO, 255, 0).astype(np.uint8)
+    cantidad, etiquetas = cv2.connectedComponents(casi_negro)
+    etiquetas_borde = set(np.unique(np.concatenate([
+        etiquetas[0, :], etiquetas[-1, :], etiquetas[:, 0], etiquetas[:, -1],
+    ]))) - {0}
+    for etiqueta in etiquetas_borde:
+        mascara[etiquetas == etiqueta] = 0
+    return mascara
+
+
+def estimar_brillo_fondo(saturacion, brillo):
+    """Mide el brillo típico del fondo usando los píxeles del borde de la foto
+    que no tienen color. Así funciona con fondo blanco puro o gris claro."""
+    borde_saturacion = np.concatenate([saturacion[0], saturacion[-1], saturacion[:, 0], saturacion[:, -1]])
+    borde_brillo = np.concatenate([brillo[0], brillo[-1], brillo[:, 0], brillo[:, -1]])
+    pixeles_fondo = borde_brillo[(borde_saturacion < SATURACION_MINIMA_FRUTA) & (borde_brillo > BRILLO_MAXIMO_RELLENO_NEGRO)]
+    return float(np.median(pixeles_fondo)) if pixeles_fondo.size else 255.0
+
+
+def calcular_mapa_textura(imagen_bgr):
+    """Desviación estándar local del gris: alta donde hay rugosidad."""
+    gris = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    ventana = (TAMANO_VENTANA_TEXTURA, TAMANO_VENTANA_TEXTURA)
+    media = cv2.blur(gris, ventana)
+    media_cuadrados = cv2.blur(gris * gris, ventana)
+    return np.sqrt(np.maximum(media_cuadrados - media * media, 0))
+
+
+def segmentar_fruta(imagen_bgr):
+    """
+    Devuelve (mascara_fruta, contornos_fruta, imagen_hsv, mapa_textura).
+
+    Pasos y su porqué:
+      1. Convertimos a HSV para razonar con "color" y "brillo" por separado.
+      2. Marcamos como fruta lo que tenga color, sea más oscuro que el fondo
+         o tenga textura. Lo de la textura sirve para el moho blanco: tiene el
+         mismo color que el fondo, pero es rugoso.
+      3. Apertura morfológica: borra puntitos sueltos de ruido.
+      4. Cierre morfológico: tapa pequeños huecos dentro de la fruta.
+      5. Nos quedamos con los contornos grandes y los rellenamos. Así la
+         máscara incluye también brillos blancos de la cáscara (reflejos),
+         que de otro modo quedarían como agujeros.
+    """
+    imagen_hsv = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2HSV)
+    _, saturacion, brillo = cv2.split(imagen_hsv)
+
+    brillo_fondo = estimar_brillo_fondo(saturacion, brillo)
+    tiene_color = saturacion > SATURACION_MINIMA_FRUTA
+    es_oscuro = brillo < brillo_fondo - DIFERENCIA_BRILLO_CON_FONDO
+    mapa_textura = calcular_mapa_textura(imagen_bgr)
+    tiene_textura = mapa_textura > DESVIACION_MINIMA_TEXTURA
+    mascara_inicial = np.where(tiene_color | es_oscuro | tiene_textura, 255, 0).astype(np.uint8)
+    mascara_inicial = eliminar_relleno_negro(mascara_inicial, brillo)
+
+    nucleo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mascara_limpia = cv2.morphologyEx(mascara_inicial, cv2.MORPH_OPEN, nucleo, iterations=2)
+    mascara_limpia = cv2.morphologyEx(mascara_limpia, cv2.MORPH_CLOSE, nucleo, iterations=3)
+
+    contornos, _ = cv2.findContours(mascara_limpia, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    area_imagen = imagen_bgr.shape[0] * imagen_bgr.shape[1]
+    contornos_fruta = [c for c in contornos if cv2.contourArea(c) >= AREA_MINIMA_CONTORNO * area_imagen]
+
+    mascara_fruta = np.zeros_like(mascara_limpia)
+    cv2.drawContours(mascara_fruta, contornos_fruta, -1, 255, thickness=cv2.FILLED)
+
+    return mascara_fruta, contornos_fruta, imagen_hsv, mapa_textura
+
+
+# ---------------------------------------------------------------------------
+# 3. Porcentaje de manchas
+# ---------------------------------------------------------------------------
+
+def detectar_pudricion_profunda(brillo, mascara_fruta):
+    """
+    Detecta huecos negros de pudrición y su halo oscuro (típico en manzanas).
+
+    ¿Por qué hace falta? Las reglas de color fijo (marrón / oscuro) a veces no
+    marcan un hueco podrido en una manzana roja: el halo es rojo-marrón muy
+    saturado y la regla lo confunde con color sano. Entonces una manzana con un
+    hueco negro grande salía con 5 % de manchas.
+
+    Pasos:
+      1. Interior de la fruta: erosionamos la máscara para ignorar el borde,
+         donde están la sombra natural del contorno y el tallo.
+      2. Núcleo: píxeles del interior MUCHO más oscuros que la fruta típica
+         (o casi negros). Una apertura morfológica borra puntitos y tallos finos.
+      3. Solo aceptamos núcleos con un tamaño mínimo (no un poro aislado).
+      4. Crecimiento de región: desde cada núcleo nos expandimos a los vecinos
+         que sigan siendo oscuros (halo marrón), sin salir del interior.
+         Así una zona roja oscura SANA, que no tiene núcleo negro, no se marca.
+    """
+    dentro_de_fruta = mascara_fruta > 0
+    brillo_tipico = float(np.median(brillo[dentro_de_fruta]))
+
+    nucleo_borde = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (EROSION_BORDE_FRUTA, EROSION_BORDE_FRUTA))
+    interior = cv2.erode(mascara_fruta, nucleo_borde) > 0
+
+    es_nucleo = (brillo < BRILLO_MAXIMO_NUCLEO_NEGRO) | (brillo < FACTOR_BRILLO_NUCLEO_PODRIDO * brillo_tipico)
+    mascara_nucleo = np.where(es_nucleo & interior, 255, 0).astype(np.uint8)
+    mascara_nucleo = cv2.morphologyEx(
+        mascara_nucleo, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+
+    cantidad, etiquetas, estadisticas, _ = cv2.connectedComponentsWithStats(mascara_nucleo)
+    area_minima = AREA_MINIMA_NUCLEO_PODRIDO * np.count_nonzero(dentro_de_fruta)
+    nucleos_validos = np.zeros_like(mascara_nucleo)
+    for etiqueta in range(1, cantidad):
+        if estadisticas[etiqueta, cv2.CC_STAT_AREA] >= area_minima:
+            nucleos_validos[etiquetas == etiqueta] = 255
+
+    zona_permitida = np.where(
+        (brillo < FACTOR_BRILLO_HALO_PODRIDO * brillo_tipico) & interior, 255, 0
+    ).astype(np.uint8)
+
+    # Crecimiento de región (reconstrucción morfológica): dilatar y recortar
+    # con la zona permitida hasta que la región deje de crecer.
+    region = nucleos_validos
+    vecindad = np.ones((3, 3), np.uint8)
+    while True:
+        region_nueva = cv2.dilate(region, vecindad) & zona_permitida
+        if np.array_equal(region_nueva, region):
+            return region_nueva > 0
+        region = region_nueva
+
+
+def calcular_mascara_manchas(imagen_hsv, mascara_fruta, mapa_textura):
+    """
+    Devuelve una máscara con los píxeles de deterioro DENTRO de la fruta.
+
+    Consideramos mancha a:
+      - Píxeles casi negros, o oscuros y poco saturados (podredumbre, moho).
+        Una sombra roja intensa de manzana NO cuenta: es color sano.
+      - Píxeles marrones: matiz entre naranja y amarillo pero con brillo
+        medio-bajo. Una banana fresca es amarilla y BRILLANTE; cuando se
+        pudre, ese mismo amarillo se vuelve marrón (pierde brillo).
+      - Moho: blanco o gris-azulado (sin color), rugoso y dentro de la fruta.
+      - Pudrición profunda: hueco negro + halo oscuro (ver detectar_pudricion_profunda).
+    """
+    matiz, saturacion, brillo = cv2.split(imagen_hsv)
+
+    es_mancha_oscura = (brillo < BRILLO_NEGRO_ABSOLUTO) | (
+        (brillo < BRILLO_MAXIMO_MANCHA_OSCURA) & (saturacion < SATURACION_MAXIMA_MANCHA_OSCURA)
+    )
+    es_mancha_marron = (
+        (matiz >= MATIZ_MINIMO_MARRON)
+        & (matiz <= MATIZ_MAXIMO_MARRON)
+        & (saturacion > SATURACION_MINIMA_MARRON)
+        & (brillo < BRILLO_MAXIMO_MARRON)
+    )
+    es_moho = (
+        (saturacion < SATURACION_MAXIMA_MOHO)
+        & (brillo >= BRILLO_MINIMO_MOHO)
+        & (mapa_textura > DESVIACION_MINIMA_TEXTURA)
+    )
+    dentro_de_fruta = mascara_fruta > 0
+
+    es_pudricion_profunda = detectar_pudricion_profunda(brillo, mascara_fruta)
+
+    es_mancha = es_mancha_oscura | es_mancha_marron | es_moho | es_pudricion_profunda
+    mascara_manchas = np.where(es_mancha & dentro_de_fruta, 255, 0)
+    return mascara_manchas.astype(np.uint8)
+
+
+def calcular_porcentaje_manchas(mascara_manchas, mascara_fruta):
+    """porcentaje_manchas = 100 * (píxeles de mancha) / (píxeles de fruta)."""
+    area_fruta = int(np.count_nonzero(mascara_fruta))
+    if area_fruta == 0:
+        return 0.0
+    area_manchas = int(np.count_nonzero(mascara_manchas))
+    return round(100.0 * area_manchas / area_fruta, 2)
+
+
+# ---------------------------------------------------------------------------
+# 4. Características para la red neuronal
+# ---------------------------------------------------------------------------
+
+def _histograma_normalizado(canal, mascara, numero_bins, rango_maximo):
+    """Histograma de un canal SOLO sobre la fruta, normalizado para sumar 1.
+
+    Normalizamos para que una fruta grande y una pequeña sean comparables:
+    importa la PROPORCIÓN de cada color, no la cantidad de píxeles.
+    """
+    histograma = cv2.calcHist([canal], [0], mascara, [numero_bins], [0, rango_maximo]).flatten()
+    total = histograma.sum()
+    return histograma / total if total > 0 else histograma
+
+
+def obtener_nombres_caracteristicas():
+    """Nombres legibles de cada posición del vector (útil para explicar el modelo)."""
+    nombres = [f"hist_matiz_{i}" for i in range(BINS_MATIZ)]
+    nombres += [f"hist_saturacion_{i}" for i in range(BINS_SATURACION)]
+    nombres += [f"hist_brillo_{i}" for i in range(BINS_BRILLO)]
+    nombres += [
+        "media_matiz", "media_saturacion", "media_brillo",
+        "desv_matiz", "desv_saturacion", "desv_brillo",
+        "relacion_aspecto", "solidez", "fraccion_area", "porcentaje_manchas",
+    ]
+    return nombres
+
+
+def extraer_caracteristicas(imagen_hsv, mascara_fruta, contornos_fruta, porcentaje_manchas):
+    """
+    Construye el vector numérico que "ve" la red neuronal.
+
+    - Histogramas H, S, V: describen la DISTRIBUCIÓN de colores de la fruta
+      (la naranja es casi toda naranja, el banano amarillo, la manzana roja/verde).
+    - Medias y desviaciones de H, S, V: resumen el color típico y qué tan
+      uniforme es.
+    - Relación de aspecto: el banano es alargado (lejos de 1); manzanas y
+      naranjas son casi redondas (cerca de 1).
+    - Solidez (área / área de la envolvente convexa): el banano es curvo
+      (solidez menor); una naranja redonda tiene solidez cercana a 1.
+    - Fracción de área y porcentaje de manchas: contexto adicional.
+    """
+    matiz, saturacion, brillo = cv2.split(imagen_hsv)
+
+    hist_matiz = _histograma_normalizado(matiz, mascara_fruta, BINS_MATIZ, 180)
+    hist_saturacion = _histograma_normalizado(saturacion, mascara_fruta, BINS_SATURACION, 256)
+    hist_brillo = _histograma_normalizado(brillo, mascara_fruta, BINS_BRILLO, 256)
+
+    pixeles_fruta = imagen_hsv[mascara_fruta > 0].astype(np.float32)
+    medias = pixeles_fruta.mean(axis=0) / np.array([180, 255, 255])
+    desviaciones = pixeles_fruta.std(axis=0) / np.array([180, 255, 255])
+
+    # Usamos el contorno más grande para describir la forma.
+    contorno_principal = max(contornos_fruta, key=cv2.contourArea)
+    (_, _), (lado_a, lado_b), _ = cv2.minAreaRect(contorno_principal)
+    relacion_aspecto = max(lado_a, lado_b) / max(min(lado_a, lado_b), 1.0)
+
+    area_contorno = cv2.contourArea(contorno_principal)
+    area_envolvente = cv2.contourArea(cv2.convexHull(contorno_principal))
+    solidez = area_contorno / area_envolvente if area_envolvente > 0 else 0.0
+
+    fraccion_area = np.count_nonzero(mascara_fruta) / mascara_fruta.size
+
+    forma_y_manchas = np.array([
+        relacion_aspecto, solidez, fraccion_area, porcentaje_manchas / 100.0,
+    ])
+
+    return np.concatenate([
+        hist_matiz, hist_saturacion, hist_brillo, medias, desviaciones, forma_y_manchas,
+    ]).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# 5. Imagen anotada para mostrar en la web
+# ---------------------------------------------------------------------------
+
+def generar_imagen_anotada_base64(imagen_bgr, contornos_fruta, mascara_manchas):
+    """
+    Dibuja sobre la foto:
+      - Las manchas pintadas en rojo semitransparente.
+      - El contorno de la fruta en verde.
+    y la devuelve como texto base64 (PNG) para insertarla directo en HTML:
+      <img src="data:image/png;base64,...">
+    """
+    anotada = imagen_bgr.copy()
+
+    capa_roja = anotada.copy()
+    capa_roja[mascara_manchas > 0] = (0, 0, 255)  # rojo en BGR
+    anotada = cv2.addWeighted(capa_roja, 0.55, anotada, 0.45, 0)
+
+    cv2.drawContours(anotada, contornos_fruta, -1, (0, 200, 0), thickness=2)
+
+    exito, buffer_png = cv2.imencode(".png", anotada)
+    if not exito:
+        return ""
+    return base64.b64encode(buffer_png.tobytes()).decode("ascii")
+
+
+# ---------------------------------------------------------------------------
+# 6. Firma visual para detectar fotos duplicadas
+# ---------------------------------------------------------------------------
+
+# Dos fotos con correlación >= 0,955 son la MISMA fruta fotografiada (Kaggle
+# repite algunas fotos con otro nombre de archivo o con otro recorte).
+UMBRAL_CORRELACION_DUPLICADO = 0.955
+LADO_FIRMA = 32
+
+
+def calcular_firma_visual(origen):
+    """
+    "Huella" de la foto: la fruta recortada, en gris, reducida a 32x32 y
+    normalizada (media 0, desviación 1). Se guardan también sus versiones
+    volteadas, porque Kaggle incluye copias espejadas de la misma foto.
+    Devuelve una lista de 4 matrices, o None si no se encuentra la fruta.
+    """
+    imagen_bgr = redimensionar_para_analisis(cargar_imagen_bgr(origen))
+    _, contornos_fruta, _, _ = segmentar_fruta(imagen_bgr)
+    if not contornos_fruta:
+        return None
+    x, y, ancho, alto = cv2.boundingRect(max(contornos_fruta, key=cv2.contourArea))
+    gris = cv2.cvtColor(imagen_bgr[y:y + alto, x:x + ancho], cv2.COLOR_BGR2GRAY)
+    firma = cv2.resize(gris, (LADO_FIRMA, LADO_FIRMA), interpolation=cv2.INTER_AREA).astype(np.float32)
+    firma = (firma - firma.mean()) / (firma.std() + 1e-6)
+    return [firma, cv2.flip(firma, 0), cv2.flip(firma, 1), cv2.flip(firma, -1)]
+
+
+def son_fotos_duplicadas(firma_a, firma_b):
+    """True si la correlación entre las dos huellas (en cualquier volteo) es muy alta."""
+    if firma_a is None or firma_b is None:
+        return False
+    correlacion = max(float(np.mean(firma_a[0] * variante)) for variante in firma_b)
+    return correlacion >= UMBRAL_CORRELACION_DUPLICADO
+
+
+# ---------------------------------------------------------------------------
+# 7. Función principal (la que usarán los demás scripts y Flask)
+# ---------------------------------------------------------------------------
+
+def analizar_imagen(origen, incluir_imagen_anotada=True):
+    """
+    Analiza una foto completa.
+
+    Parámetros:
+        origen: ruta del archivo (str/Path) o bytes de la imagen.
+        incluir_imagen_anotada: si es False se omite el base64 (más rápido
+            al entrenar con cientos de fotos).
+
+    Devuelve un diccionario:
+        segmentacion_valida  -> True si se encontró una fruta razonable.
+        fraccion_area_fruta  -> qué parte de la imagen ocupa la fruta (0 a 1).
+        porcentaje_manchas   -> % de la fruta con deterioro visible.
+        caracteristicas      -> vector numpy para la red neuronal (o None).
+        imagen_anotada_base64-> PNG en base64 (o "" si no se pidió).
+    """
+    imagen_bgr = redimensionar_para_analisis(cargar_imagen_bgr(origen))
+    mascara_fruta, contornos_fruta, imagen_hsv, mapa_textura = segmentar_fruta(imagen_bgr)
+
+    fraccion_area = np.count_nonzero(mascara_fruta) / mascara_fruta.size
+    # Si casi no hay fruta (<5 %) o "todo" es fruta (>98 %, fondo no blanco),
+    # la segmentación no es confiable.
+    segmentacion_valida = bool(contornos_fruta) and 0.05 <= fraccion_area <= 0.98
+
+    if not segmentacion_valida:
+        return {
+            "segmentacion_valida": False,
+            "fraccion_area_fruta": round(float(fraccion_area), 4),
+            "porcentaje_manchas": 0.0,
+            "caracteristicas": None,
+            "imagen_anotada_base64": "",
+        }
+
+    mascara_manchas = calcular_mascara_manchas(imagen_hsv, mascara_fruta, mapa_textura)
+    porcentaje_manchas = calcular_porcentaje_manchas(mascara_manchas, mascara_fruta)
+    caracteristicas = extraer_caracteristicas(
+        imagen_hsv, mascara_fruta, contornos_fruta, porcentaje_manchas
+    )
+
+    imagen_anotada = ""
+    if incluir_imagen_anotada:
+        imagen_anotada = generar_imagen_anotada_base64(imagen_bgr, contornos_fruta, mascara_manchas)
+
+    return {
+        "segmentacion_valida": True,
+        "fraccion_area_fruta": round(float(fraccion_area), 4),
+        "porcentaje_manchas": porcentaje_manchas,
+        "caracteristicas": caracteristicas,
+        "imagen_anotada_base64": imagen_anotada,
+    }

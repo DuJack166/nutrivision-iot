@@ -1,0 +1,15 @@
+# Dataset original de Kaggle (pesado): se regenera con preparar_dataset.py
+dataset_crudo/
+
+# Entornos virtuales y caché de Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Sistema y herramientas
+.DS_Store
+.playwright-mcp/
+
+# Documentos de entrega de la universidad (privados)
+docs/

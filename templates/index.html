@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NutriVision IoT · Gemelo Digital</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='18' r='11' fill='%2334d399'/><rect x='15' y='3' width='2' height='7' fill='%23a3e635'/></svg>">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/estilos.css') }}">
+  <!-- Librerías guardadas en local: el Modo Laboratorio funciona sin internet -->
+  <script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "{{ url_for('static', filename='vendor/three.module.js') }}",
+        "three/addons/OrbitControls.js": "{{ url_for('static', filename='vendor/OrbitControls.js') }}"
+      }
+    }
+  </script>
+</head>
+<body>
+
+<!-- ============================ CABECERA ============================ -->
+<header class="cabecera">
+  <div class="marca">
+    <svg class="marca-icono" viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="18" r="11" fill="none" stroke="currentColor" stroke-width="2"/>
+      <path d="M16 7 V3 M16 7 C19 4 23 4 24 6" stroke="currentColor" stroke-width="2" fill="none"/>
+      <path d="M9 19 h4 l2 -4 l3 8 l2 -4 h3" stroke="currentColor" stroke-width="1.8" fill="none"/>
+    </svg>
+    <div>
+      <h1>NutriVision <span>IoT</span></h1>
+      <p>Báscula inteligente · Visión artificial · ESP32</p>
+    </div>
+  </div>
+
+  <nav class="pestanas" role="tablist">
+    <button class="pestana activa" data-pestana="panel" role="tab">Panel en vivo</button>
+    <button class="pestana" data-pestana="galeria" role="tab">Galería del dataset</button>
+    <button class="pestana" data-pestana="sustentacion" role="tab">Sustentación</button>
+  </nav>
+
+  <div class="cabecera-derecha">
+    <div class="selector-modo" role="radiogroup" aria-label="Modo de operación">
+      <button data-modo="WOKWI" role="radio">Modo IoT en Vivo (Wokwi)</button>
+      <button data-modo="LABORATORIO" role="radio" class="activo">Modo Laboratorio Virtual 3D</button>
+    </div>
+    <button id="boton-audio" class="boton-audio" aria-pressed="true" title="Silenciar / activar el sonido del buzzer">
+      <svg class="icono-sonido" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <svg class="icono-mudo" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9zM17 9l5 6M22 9l-5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <span class="texto-audio">Audio</span>
+    </button>
+    <div id="pildora-wokwi" class="pildora-wokwi desconectado" title="Estado de la conexión con el ESP32 en Wokwi">
+      <span class="punto"></span><span class="texto">Wokwi DESCONECTADO</span>
+    </div>
+  </div>
+</header>
+
+<main>
+<!-- ============================ PANEL EN VIVO ============================ -->
+<section id="vista-panel" class="vista activa">
+
+  <div class="rejilla-panel">
+
+    <!-- Gemelo digital 3D -->
+    <article class="tarjeta tarjeta-gemelo">
+      <div class="tarjeta-titulo">
+        <h2>Gemelo digital 3D</h2>
+        <span class="ayuda">Arrastra para rotar · rueda para acercar</span>
+      </div>
+      <div id="contenedor-3d" class="contenedor-3d">
+        <div class="lecturas-flotantes">
+          <div class="lectura"><span>Peso</span><strong id="lectura-peso">0.0</strong><em>g</em></div>
+          <div class="lectura"><span>Gas MQ-135</span><strong id="lectura-gas">0</strong><em>ADC</em></div>
+          <div class="lectura"><span>Voltaje</span><strong id="lectura-voltaje">0.000</strong><em>V</em></div>
+          <div class="lectura"><span>Estado</span><strong id="lectura-estado" class="etiqueta-estado espera">ESPERA</strong></div>
+        </div>
+        <div id="aviso-modo" class="aviso-modo"></div>
+      </div>
+      <div class="acciones-principales">
+        <button id="boton-fruta-aleatoria" class="boton boton-principal">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l2-3h6l2 3h3v12H4z M12 10a3.5 3.5 0 1 0 0 7a3.5 3.5 0 0 0 0-7" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          Colocar Fruta Aleatoria del Dataset
+        </button>
+        <label class="boton boton-secundario">
+          <input id="entrada-foto" type="file" accept="image/*" hidden>
+          Subir foto
+        </label>
+        <button id="boton-camara" class="boton boton-secundario">Cámara web</button>
+      </div>
+    </article>
+
+    <!-- Comparación visual -->
+    <article class="tarjeta tarjeta-comparacion">
+      <div class="tarjeta-titulo">
+        <h2>Visión artificial</h2>
+        <span id="origen-analisis" class="ayuda">Sin muestra analizada</span>
+      </div>
+      <div class="comparacion-fotos">
+        <figure>
+          <div class="marco-foto"><img id="foto-real" alt="Foto real de la muestra"><span class="marco-vacio">Foto real</span></div>
+          <figcaption>Foto real del dataset</figcaption>
+        </figure>
+        <figure>
+          <div class="marco-foto"><img id="foto-mascara" alt="Máscara de manchas de OpenCV"><span class="marco-vacio">Máscara OpenCV</span></div>
+          <figcaption><i class="muestra-color verde"></i>contorno · <i class="muestra-color rojo"></i>manchas</figcaption>
+        </figure>
+      </div>
+
+      <div class="resultados">
+        <div class="dato">
+          <span>Red neuronal predice</span>
+          <strong id="dato-fruta">—</strong>
+          <div class="barra-confianza"><i id="barra-confianza"></i></div>
+          <small id="dato-confianza">confianza —</small>
+        </div>
+        <div class="dato">
+          <span>Etiqueta real</span>
+          <strong id="dato-fruta-real">—</strong>
+          <small id="dato-estado-real">estado real —</small>
+        </div>
+        <div class="dato">
+          <span>Manchas (OpenCV)</span>
+          <strong id="dato-manchas">—</strong>
+          <small id="dato-estado-vision">estado por visión —</small>
+        </div>
+        <div class="dato">
+          <span>Estado fusionado</span>
+          <strong id="dato-estado">—</strong>
+          <small>manchas + gas (reglas del firmware)</small>
+        </div>
+        <div class="dato">
+          <span>Calorías estimadas</span>
+          <strong id="dato-calorias">—</strong>
+          <small id="dato-peso-usado">según peso medido</small>
+        </div>
+        <div class="dato">
+          <span>Azúcares estimados</span>
+          <strong id="dato-azucares">—</strong>
+          <small>referencia USDA por 100 g</small>
+        </div>
+      </div>
+
+      <div class="veredictos">
+        <div class="veredicto" id="veredicto-fruta"><span>Fruta</span><strong>—</strong></div>
+        <div class="veredicto" id="veredicto-estado"><span>Estado</span><strong>—</strong></div>
+      </div>
+    </article>
+
+    <!-- Gráficas -->
+    <article class="tarjeta tarjeta-graficas">
+      <div class="tarjeta-titulo">
+        <h2>Historial en tiempo real</h2>
+        <span class="ayuda" id="texto-origen-datos">Datos simulados (Laboratorio)</span>
+      </div>
+      <div class="graficas">
+        <div class="grafica"><canvas id="grafica-peso"></canvas></div>
+        <div class="grafica"><canvas id="grafica-gas"></canvas></div>
+      </div>
+    </article>
+
+    <!-- Control remoto -->
+    <article class="tarjeta tarjeta-control">
+      <div class="tarjeta-titulo">
+        <h2>Control remoto del ESP32</h2>
+        <span class="ayuda" id="texto-cola">Cola vacía</span>
+      </div>
+      <div class="botones-control">
+        <button class="boton-control" data-comando="tara">
+          <svg viewBox="0 0 24 24"><path d="M3 18h18M6 18l2-8h8l2 8M12 10V5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          Tara remota
+        </button>
+        <button class="boton-control" data-comando="buzzer">
+          <svg viewBox="0 0 24 24"><path d="M5 9v6h4l5 4V5L9 9zM17 9a4 4 0 0 1 0 6M19.5 6.5a8 8 0 0 1 0 11" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          Probar buzzer
+        </button>
+        <button class="boton-control" data-comando="probar_led">
+          <svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9V16h7v-2.1A6 6 0 0 0 12 3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          Probar LED
+        </button>
+        <button class="boton-control" data-comando="reiniciar_alerta">
+          <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          Reiniciar alerta
+        </button>
+      </div>
+      <dl class="estado-esp32">
+        <div><dt>Estado reportado por el ESP32</dt><dd id="estado-reportado">—</dd></div>
+        <div><dt>Alerta Telegram enviada</dt><dd id="alerta-enviada">No</dd></div>
+        <div><dt>Última sincronización</dt><dd id="ultima-sync">nunca</dd></div>
+        <div><dt>Pruebas registradas</dt><dd id="total-pruebas">0</dd></div>
+      </dl>
+    </article>
+  </div>
+</section>
+
+<!-- ============================ GALERÍA ============================ -->
+<section id="vista-galeria" class="vista">
+  <div class="barra-filtros">
+    <div class="grupo-filtro" data-filtro="fruta">
+      <button class="chip activo" data-valor="TODAS">Todas</button>
+      <button class="chip" data-valor="Manzana">Manzana</button>
+      <button class="chip" data-valor="Banano">Banano</button>
+      <button class="chip" data-valor="Naranja">Naranja</button>
+    </div>
+    <div class="grupo-filtro" data-filtro="estado">
+      <button class="chip activo" data-valor="TODOS">Todos</button>
+      <button class="chip" data-valor="FRESCA">Fresca</button>
+      <button class="chip" data-valor="MADURA">Madura</button>
+      <button class="chip" data-valor="SOBREMADURA">Sobremadura</button>
+    </div>
+    <span id="contador-galeria" class="contador"></span>
+  </div>
+  <p class="nota-galeria">135 fotos balanceadas (15 por fruta y estado) elegidas por su % real de manchas, casi todas de la carpeta <code>test</code> de Kaggle; las pocas que vienen de <code>train</code> se excluyeron del entrenamiento. La red neuronal nunca las vio. Haz clic en una para colocarla en la báscula.</p>
+  <div id="rejilla-galeria" class="rejilla-galeria"></div>
+</section>
+
+<!-- ============================ SUSTENTACIÓN ============================ -->
+<section id="vista-sustentacion" class="vista">
+  <div class="sustentacion">
+
+    <header class="sus-encabezado">
+      <p class="sobretitulo">Entregas 3 y 4 · Laboratorio de Electrónica Digital · UTP</p>
+      <h2>Validación del prototipo NutriVision</h2>
+      <p>Todas las cifras de esta pestaña se calculan en vivo: las métricas de la red neuronal salen de <code>metricas_modelo.json</code> y la tabla de error se recalcula con cada prueba ejecutada en el panel.</p>
+    </header>
+
+    <div class="kpis" id="kpis-modelo"></div>
+
+    <div class="sus-doble">
+      <article class="tarjeta">
+        <div class="tarjeta-titulo"><h3>Desempeño por fruta (135 fotos no vistas)</h3></div>
+        <table class="tabla" id="tabla-por-fruta"></table>
+        <p class="nota" id="nota-modelo"></p>
+      </article>
+      <article class="tarjeta">
+        <div class="tarjeta-titulo"><h3>Matriz de confusión de fruta</h3><span class="ayuda">filas = real · columnas = predicho</span></div>
+        <div id="matriz-confusion" class="matriz"></div>
+        <h4 class="subtitulo">Estado por % de manchas (solo cámara)</h4>
+        <div id="matriz-estado-vision" class="matriz"></div>
+      </article>
+    </div>
+
+    <article class="tarjeta">
+      <div class="tarjeta-titulo">
+        <h3>Análisis de error cuantitativo</h3>
+        <button id="boton-lote" class="boton boton-secundario boton-pequeno">Ejecutar 12 pruebas automáticas</button>
+      </div>
+      <div class="kpis kpis-pequenos" id="kpis-error"></div>
+      <div class="sus-doble sus-doble-ajustado">
+        <div class="tabla-desplazable"><table class="tabla tabla-compacta" id="tabla-error"></table></div>
+        <div>
+          <h4 class="subtitulo">Estado real vs. diagnosticado</h4>
+          <div id="matriz-estados" class="matriz"></div>
+          <p class="nota">En el Modo Laboratorio el gas se <strong>simula</strong> a partir de la etiqueta del dataset, por lo que la exactitud de estado allí refleja la lógica de fusión, no una medición química real.</p>
+        </div>
+      </div>
+    </article>
+
+    <article class="tarjeta">
+      <div class="tarjeta-titulo"><h3>Cumplimiento de objetivos específicos</h3></div>
+      <table class="tabla tabla-objetivos">
+        <thead><tr><th>Objetivo</th><th>Evidencia</th><th>Estado</th></tr></thead>
+        <tbody>
+          <tr><td>Diseñar el circuito HX711 + MQ-135 + ESP32 para medir peso y gases.</td><td>Asignación de GPIO y protecciones (Cap. 2), montaje funcional en Wokwi, lecturas visibles en el gemelo y las gráficas.</td><td><span class="sello parcial">Cumplido en simulación</span></td></tr>
+          <tr><td>Entrenar una red neuronal liviana con cámara web para clasificar la fruta y cuantificar manchas.</td><td>MLP (scikit-learn) evaluado en 135 fotos no vistas; % de manchas real con OpenCV; análisis desde webcam o foto.</td><td><span class="sello cumplido">Cumplido</span></td></tr>
+          <tr><td>Firmware y canal PC ↔ ESP32 para cruzar visión, peso y gas y calcular calorías y azúcares.</td><td>Endpoint <code>/api/esp32/sincronizar</code> bidireccional, comandos remotos, reglas de estado idénticas en servidor y firmware.</td><td><span class="sello cumplido">Cumplido</span></td></tr>
+          <tr><td>Wi-Fi + Telegram para alertas automáticas.</td><td>Alerta en estado SOBREMADURA con bandera anti-repetición y reinicio remoto. Falta registrar la recepción en un teléfono real.</td><td><span class="sello parcial">Cumplido en simulación</span></td></tr>
+          <tr><td>Calibrar y validar con frutas reales (verdes, maduras, sobremaduras).</td><td>Error de peso calculado contra patrones simulados. Faltan las masas patrón físicas y la curva Rs/R0 del MQ-135.</td><td><span class="sello pendiente">Pendiente en hardware</span></td></tr>
+        </tbody>
+      </table>
+    </article>
+
+    <div class="sus-doble">
+      <article class="tarjeta">
+        <div class="tarjeta-titulo"><h3>Conclusiones técnicas</h3></div>
+        <ul class="lista" id="lista-conclusiones"></ul>
+      </article>
+      <article class="tarjeta">
+        <div class="tarjeta-titulo"><h3>Mejoras futuras</h3></div>
+        <ul class="lista">
+          <li>Calibrar la celda de carga con masas patrón en varios puntos (p. ej. 50, 100, 200, 500 g) y reemplazar el factor 0,42 de Wokwi.</li>
+          <li>Caracterizar el MQ-135 real: precalentamiento de 24-48 h, medir R0 en aire limpio y construir la curva Rs/R0 para cada fruta en cámara cerrada.</li>
+          <li>Ampliar el dataset con fotos propias tomadas por la webcam del prototipo (misma luz y fondo) y con más frutas.</li>
+          <li>Probar una CNN ligera (MobileNetV2 con transfer learning) y comparar exactitud y tiempo de inferencia con el MLP actual.</li>
+          <li>Guardar el historial en una base de datos para analizar la evolución de la maduración durante días.</li>
+          <li>Reemplazar el polling HTTP por MQTT o WebSockets para reducir latencia y consumo.</li>
+        </ul>
+      </article>
+    </div>
+
+    <aside class="rigor">
+      <h3>Nota de rigor sobre el sensor MQ-135</h3>
+      <p>El MQ-135 responde a una mezcla de gases (amoníaco, alcoholes, CO₂, compuestos volátiles) y no es selectivo a etileno. La lectura <code>gas_adc</code> es un <strong>indicador relativo</strong> (código de 0 a 4095 del ADC de 12 bits), no una concentración en ppm. En Wokwi el sensor se reemplaza por un potenciómetro, y en el Modo Laboratorio el valor se simula. Los umbrales 1500 y 2500 son parámetros experimentales del prototipo, no límites científicos de inocuidad alimentaria.</p>
+    </aside>
+  </div>
+</section>
+</main>
+
+<!-- ============================ MODAL CÁMARA ============================ -->
+<dialog id="modal-camara" class="modal">
+  <div class="modal-contenido">
+    <div class="tarjeta-titulo"><h3>Cámara web</h3><button class="boton-cerrar" id="cerrar-camara" aria-label="Cerrar">×</button></div>
+    <video id="video-camara" autoplay playsinline muted></video>
+    <p class="nota">Coloca la fruta sobre un fondo claro, que ocupe buena parte del cuadro.</p>
+    <button id="boton-capturar" class="boton boton-principal">Capturar y analizar</button>
+  </div>
+</dialog>
+
+<div id="contenedor-avisos" class="contenedor-avisos" aria-live="polite"></div>
+
+<script type="module" src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

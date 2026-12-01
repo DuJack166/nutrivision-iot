@@ -1,0 +1,329 @@
+"""
+entrenar_modelo.py - Entrena la red neuronal liviana de NutriVision.
+
+Tarea: reconocer QUÉ fruta es (Manzana, Banano o Naranja) a partir de las
+características de color y forma que calcula motor_vision.py.
+Además mide qué tan bien se acierta el ESTADO (FRESCA / MADURA / SOBREMADURA)
+con las reglas de reglas_estado.py usando la fruta que predijo la red.
+
+Datos:
+    ENTRENAMIENTO -> dataset_crudo/dataset/train (hasta 400 fotos por carpeta).
+    PRUEBA        -> las 135 fotos de static/dataset/ (15 por fruta y estado).
+
+¡Cuidado con la fuga de datos de Kaggle!
+    Kaggle separó train y test DESPUÉS de crear copias rotadas, volteadas,
+    con ruido o desplazadas de cada foto. Resultado: cada foto de test tiene
+    su original o alguna copia dentro de train. Si entrenáramos así, la red
+    ya habría "visto" la misma fruta y la exactitud saldría inflada.
+    Solución: agrupar por "foto base" (el nombre sin el prefijo de aumento)
+    y EXCLUIR de train todas las variantes de las 135 fotos de prueba.
+    Además se excluyen las fotos de train que son la MISMA fruta con otro
+    nombre de archivo (Kaggle repite algunas): se detectan por su huella
+    visual (motor_vision.calcular_firma_visual).
+
+¿Por qué MLPClassifier?
+    Es un perceptrón multicapa (red neuronal densa) liviano: entrena en
+    segundos en un portátil, no necesita GPU y cabe en un archivo pequeño.
+"""
+
+import json
+import random
+import re
+from datetime import datetime
+from pathlib import Path
+
+import joblib
+import numpy as np
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+from motor_vision import (
+    analizar_imagen, calcular_firma_visual, obtener_nombres_caracteristicas, son_fotos_duplicadas,
+)
+from reglas_estado import ESTADOS, diagnosticar_estado, diagnosticar_estado_solo_vision
+
+CARPETA_PROYECTO = Path(__file__).resolve().parent
+CARPETA_TRAIN = CARPETA_PROYECTO / "dataset_crudo" / "dataset" / "train"  # único nivel usado
+ARCHIVO_METADATA = CARPETA_PROYECTO / "datos_dataset.json"
+ARCHIVO_MODELO = CARPETA_PROYECTO / "modelo_frutas.joblib"
+ARCHIVO_METRICAS = CARPETA_PROYECTO / "metricas_modelo.json"
+
+FOTOS_POR_CARPETA = 400
+SEMILLA = 42
+CLASES = ["Manzana", "Banano", "Naranja"]
+
+# Prefijos que Kaggle agrega a las copias aumentadas de una misma foto.
+PATRON_PREFIJO_AUMENTO = re.compile(r"^(rotated_by_\d+_|vertical_flip_|saltandpepper_|translation_)")
+
+CARPETA_A_FRUTA = {
+    "freshapples": "Manzana", "rottenapples": "Manzana",
+    "freshbanana": "Banano",  "rottenbanana": "Banano",
+    "freshoranges": "Naranja", "rottenoranges": "Naranja",
+}
+
+
+def obtener_nombre_base(nombre_archivo):
+    """'rotated_by_15_Screen Shot X.png' -> 'Screen Shot X.png' (la foto original)."""
+    return PATRON_PREFIJO_AUMENTO.sub("", nombre_archivo)
+
+
+def obtener_fotos_base_de_prueba():
+    """Conjunto (carpeta, foto base) de las 135 fotos de prueba."""
+    metadata = json.loads(ARCHIVO_METADATA.read_text(encoding="utf-8"))
+    return {(foto["carpeta_origen"], obtener_nombre_base(foto["archivo_origen"])) for foto in metadata}
+
+
+def obtener_firmas_de_prueba():
+    """Huella visual de cada una de las 135 fotos de prueba."""
+    metadata = json.loads(ARCHIVO_METADATA.read_text(encoding="utf-8"))
+    return [calcular_firma_visual(CARPETA_PROYECTO / foto["ruta_imagen"]) for foto in metadata]
+
+
+def agrupar_por_foto_base(archivos):
+    """{foto base: [archivos]} -> una foto original con todas sus copias aumentadas."""
+    grupos = {}
+    for archivo in archivos:
+        grupos.setdefault(obtener_nombre_base(archivo.name), []).append(archivo)
+    return grupos
+
+
+def elegir_representante(archivos_del_grupo):
+    """La copia más fiel del grupo para comparar huellas: original o volteada
+    (las rotadas cambian el recorte y no sirven para comparar)."""
+    for prefijo in ("Screen Shot", "vertical_flip_"):
+        for archivo in archivos_del_grupo:
+            if archivo.name.startswith(prefijo):
+                return archivo
+    return None
+
+
+def es_gemela_de_prueba(archivos_del_grupo, firmas_prueba):
+    """True si la foto base es la MISMA fruta que alguna foto de prueba."""
+    representante = elegir_representante(archivos_del_grupo)
+    if representante is None:
+        return False
+    firma = calcular_firma_visual(representante)
+    return any(son_fotos_duplicadas(firma, firma_prueba) for firma_prueba in firmas_prueba)
+
+
+def cargar_datos_entrenamiento():
+    """
+    Toma hasta 400 fotos por carpeta de TRAIN y calcula sus características.
+    Antes excluye (1) todas las variantes de las fotos de prueba por nombre
+    y (2) las fotos "gemelas" de una foto de prueba aunque tengan otro nombre.
+    """
+    generador_aleatorio = random.Random(SEMILLA)
+    fotos_base_prueba = obtener_fotos_base_de_prueba()
+    firmas_prueba = obtener_firmas_de_prueba()
+    caracteristicas, etiquetas = [], []
+    descartadas_total = 0
+    excluidas_por_fuga = 0
+    excluidas_por_gemela = 0
+
+    for carpeta, fruta in CARPETA_A_FRUTA.items():
+        grupos = agrupar_por_foto_base(sorted((CARPETA_TRAIN / carpeta).glob("*.png")))
+        archivos = []
+        for foto_base, archivos_del_grupo in grupos.items():
+            if (carpeta, foto_base) in fotos_base_prueba:
+                excluidas_por_fuga += len(archivos_del_grupo)
+            elif es_gemela_de_prueba(archivos_del_grupo, firmas_prueba):
+                excluidas_por_gemela += len(archivos_del_grupo)
+            else:
+                archivos.extend(archivos_del_grupo)
+        generador_aleatorio.shuffle(archivos)
+
+        usadas = 0
+        for archivo in archivos:
+            analisis = analizar_imagen(archivo, incluir_imagen_anotada=False)
+            if not analisis["segmentacion_valida"]:
+                descartadas_total += 1
+                continue
+            caracteristicas.append(analisis["caracteristicas"])
+            etiquetas.append(fruta)
+            usadas += 1
+            if usadas == FOTOS_POR_CARPETA:
+                break
+        print(f"  train/{carpeta:14s}: {usadas} fotos usadas")
+
+    exclusiones = {"por_nombre": excluidas_por_fuga, "por_gemela_visual": excluidas_por_gemela}
+    return np.array(caracteristicas), np.array(etiquetas), descartadas_total, exclusiones
+
+
+def cargar_datos_prueba():
+    """Carga las 135 fotos de static/dataset/ con su etiqueta real, su % de
+    manchas medido y el gas esperado (para evaluar también el ESTADO)."""
+    metadata = json.loads(ARCHIVO_METADATA.read_text(encoding="utf-8"))
+    caracteristicas, etiquetas, estados, manchas, gases = [], [], [], [], []
+    for foto in metadata:
+        analisis = analizar_imagen(CARPETA_PROYECTO / foto["ruta_imagen"], incluir_imagen_anotada=False)
+        if not analisis["segmentacion_valida"]:
+            raise RuntimeError(f"Foto de prueba sin segmentación válida: {foto['ruta_imagen']}")
+        caracteristicas.append(analisis["caracteristicas"])
+        etiquetas.append(foto["fruta"])
+        estados.append(foto["estado_real"])
+        manchas.append(analisis["porcentaje_manchas"])
+        gases.append(foto["gas_esperado_adc"])
+    return (np.array(caracteristicas), np.array(etiquetas), np.array(estados),
+            np.array(manchas), np.array(gases))
+
+
+def evaluar_estados(frutas_predichas, estados_reales, manchas, gases):
+    """
+    Mide el acierto de ESTADO con las mismas reglas del servidor y el firmware,
+    usando la fruta que PREDIJO la red (como en la vida real, el sistema no
+    conoce la etiqueta).
+      - Solo visión: únicamente el % de manchas. Es la métrica honesta de la cámara.
+      - Fusión visión + gas: agrega el gas esperado de cada muestra. Ese gas se
+        simula a partir de la etiqueta, así que mide la lógica de fusión, no
+        una medición química real.
+    """
+    solo_vision = np.array([
+        diagnosticar_estado_solo_vision(m, f) for m, f in zip(manchas, frutas_predichas)
+    ])
+    fusion = np.array([
+        diagnosticar_estado(g, m, f) for g, m, f in zip(gases, manchas, frutas_predichas)
+    ])
+    exactitud_vision_por_fruta = {}
+    for fruta in CLASES:
+        filtro = frutas_predichas == fruta
+        exactitud_vision_por_fruta[fruta] = round(float(accuracy_score(estados_reales[filtro], solo_vision[filtro])), 4)
+    return {
+        "exactitud_solo_vision": round(float(accuracy_score(estados_reales, solo_vision)), 4),
+        "exactitud_fusion_gas": round(float(accuracy_score(estados_reales, fusion)), 4),
+        "exactitud_solo_vision_por_fruta_predicha": exactitud_vision_por_fruta,
+        "matriz_solo_vision": {
+            "etiquetas": ESTADOS,
+            "valores": confusion_matrix(estados_reales, solo_vision, labels=ESTADOS).tolist(),
+        },
+        "predicciones_solo_vision": solo_vision,
+    }
+
+
+def crear_modelo():
+    """
+    Pipeline de dos pasos:
+      1. StandardScaler: pone todas las características en la misma escala
+         (media 0, desviación 1). Sin esto, la red aprendería peor porque
+         unas variables tienen valores mucho más grandes que otras.
+      2. MLPClassifier: red con 2 capas ocultas (64 y 32 neuronas).
+         early_stopping detiene el entrenamiento cuando deja de mejorar
+         para evitar el sobreajuste (memorizar en vez de aprender).
+    """
+    return Pipeline([
+        ("escalador", StandardScaler()),
+        ("red_neuronal", MLPClassifier(
+            hidden_layer_sizes=(64, 32),
+            activation="relu",
+            early_stopping=True,
+            max_iter=500,
+            random_state=SEMILLA,
+        )),
+    ])
+
+
+def main():
+    print("Extrayendo características de TRAIN...")
+    x_entrenamiento, y_entrenamiento, descartadas, exclusiones = cargar_datos_entrenamiento()
+    print(f"  Total entrenamiento: {len(y_entrenamiento)} fotos ({descartadas} descartadas)")
+    print(f"  Excluidas de train por ser variantes de las fotos de prueba: {exclusiones['por_nombre']}")
+    print(f"  Excluidas de train por ser gemelas visuales de una foto de prueba: {exclusiones['por_gemela_visual']}")
+
+    print("\nExtrayendo características de las 135 fotos de prueba...")
+    x_prueba, y_prueba, estados_prueba, manchas_prueba, gases_prueba = cargar_datos_prueba()
+
+    print("\nEntrenando red neuronal...")
+    modelo = crear_modelo()
+    modelo.fit(x_entrenamiento, y_entrenamiento)
+    red = modelo.named_steps["red_neuronal"]
+    print(f"  Épocas: {red.n_iter_} | validación interna: {red.best_validation_score_:.4f}")
+
+    # ----- Evaluación estricta sobre fotos no vistas: FRUTA -----
+    y_predicho = modelo.predict(x_prueba)
+    exactitud = accuracy_score(y_prueba, y_predicho)
+    reporte = classification_report(y_prueba, y_predicho, labels=CLASES, output_dict=True, zero_division=0)
+    matriz = confusion_matrix(y_prueba, y_predicho, labels=CLASES)
+
+    exactitud_por_estado = {}
+    for estado in ESTADOS:
+        filtro = estados_prueba == estado
+        exactitud_por_estado[estado] = round(float(accuracy_score(y_prueba[filtro], y_predicho[filtro])), 4)
+
+    # ----- Evaluación del ESTADO -----
+    evaluacion_estado = evaluar_estados(y_predicho, estados_prueba, manchas_prueba, gases_prueba)
+    estados_vision = evaluacion_estado.pop("predicciones_solo_vision")
+
+    errores = [
+        {"fruta_real": real, "fruta_predicha": pred, "estado_real": est}
+        for real, pred, est in zip(y_prueba, y_predicho, estados_prueba) if real != pred
+    ]
+    errores_estado = [
+        {"fruta_real": fruta, "estado_real": real, "estado_solo_vision": pred, "porcentaje_manchas": float(m)}
+        for fruta, real, pred, m in zip(y_prueba, estados_prueba, estados_vision, manchas_prueba) if real != pred
+    ]
+
+    metricas = {
+        "fecha_entrenamiento": datetime.now().isoformat(timespec="seconds"),
+        "modelo": "MLPClassifier (scikit-learn)",
+        "arquitectura": {
+            "entradas": int(x_entrenamiento.shape[1]),
+            "capas_ocultas": [64, 32],
+            "salidas": len(CLASES),
+            "activacion": "relu",
+            "epocas": int(red.n_iter_),
+        },
+        "datos": {
+            "ruta_entrenamiento": "dataset_crudo/dataset/train",
+            "ruta_prueba": "static/dataset (15 por fruta y estado; test de Kaggle, completado con train solo donde test no alcanzó)",
+            "fotos_entrenamiento": int(len(y_entrenamiento)),
+            "fotos_prueba": int(len(y_prueba)),
+            "fotos_descartadas_entrenamiento": int(descartadas),
+            "fotos_train_excluidas_por_fuga": int(exclusiones["por_nombre"]),
+            "fotos_train_excluidas_por_gemela_visual": int(exclusiones["por_gemela_visual"]),
+            "nota_fuga": "Kaggle separó train/test después del aumento de datos; se excluyeron de train todas las variantes de las 135 fotos de prueba y las fotos visualmente idénticas con otro nombre.",
+        },
+        "exactitud": round(float(exactitud), 4),
+        "por_fruta": {
+            fruta: {
+                "precision": round(reporte[fruta]["precision"], 4),
+                "recall": round(reporte[fruta]["recall"], 4),
+                "f1": round(reporte[fruta]["f1-score"], 4),
+                "soporte": int(reporte[fruta]["support"]),
+            }
+            for fruta in CLASES
+        },
+        "exactitud_por_estado": exactitud_por_estado,
+        "matriz_confusion": {"etiquetas": CLASES, "valores": matriz.tolist()},
+        "errores": errores,
+        "estado": {**evaluacion_estado, "errores": errores_estado},
+    }
+
+    joblib.dump(
+        {"modelo": modelo, "clases": CLASES, "nombres_caracteristicas": obtener_nombres_caracteristicas()},
+        ARCHIVO_MODELO,
+    )
+    ARCHIVO_METRICAS.write_text(json.dumps(metricas, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # ----- Reporte en consola -----
+    print(f"\nEXACTITUD DE FRUTA (135 fotos no vistas): {exactitud * 100:.2f}%")
+    print(classification_report(y_prueba, y_predicho, labels=CLASES, zero_division=0))
+    print("Matriz de confusión de fruta (filas = real, columnas = predicho):")
+    print("            " + "  ".join(f"{c:>8s}" for c in CLASES))
+    for fruta, fila in zip(CLASES, matriz):
+        print(f"  {fruta:8s}  " + "  ".join(f"{v:8d}" for v in fila))
+    print(f"\nExactitud de fruta por estado: {exactitud_por_estado}")
+
+    print(f"\nEXACTITUD DE ESTADO solo visión (manchas): {evaluacion_estado['exactitud_solo_vision'] * 100:.2f}%")
+    print(f"EXACTITUD DE ESTADO visión + gas:          {evaluacion_estado['exactitud_fusion_gas'] * 100:.2f}%")
+    print(f"Estado solo visión por fruta: {evaluacion_estado['exactitud_solo_vision_por_fruta_predicha']}")
+    print("Matriz de estado solo visión (filas = real, columnas = diagnosticado):")
+    print("               " + "  ".join(f"{e:>11s}" for e in ESTADOS))
+    for estado, fila in zip(ESTADOS, evaluacion_estado["matriz_solo_vision"]["valores"]):
+        print(f"  {estado:11s}  " + "  ".join(f"{v:11d}" for v in fila))
+    print(f"\nModelo guardado en: {ARCHIVO_MODELO}")
+    print(f"Métricas guardadas en: {ARCHIVO_METRICAS}")
+
+
+if __name__ == "__main__":
+    main()

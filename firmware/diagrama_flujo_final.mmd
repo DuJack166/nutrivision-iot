@@ -1,0 +1,49 @@
+%% Diagrama de flujo final - NutriVision IoT (firmware nutrivision_wokwi.ino)
+%% Importar en Draw.io: Organizar > Insertar > Avanzado > Mermaid
+flowchart TD
+    INICIO([Encender ESP32]) --> SETUP
+
+    subgraph SETUP["setup()"]
+        S1[Serial 115200 baudios] --> S2[pinMode: LED RGB 25/26/27, buzzer 23, MQ-135 34]
+        S2 --> S3[ADC 12 bits + atenuación 11 dB en GPIO34 ADC1]
+        S3 --> S4[OLED SSD1306 0x3C en SDA 21 / SCL 22, setTextWrap false]
+        S4 --> S5[HX711 en DT 19 / SCK 18, escala 0.42, tare 10 muestras]
+        S5 --> S6[Conectar Wi-Fi Wokwi-GUEST, máx. 10 s]
+        S6 --> S7{¿URL del servidor configurada?}
+        S7 -- Sí --> S8[Modo IoT: sincronización HTTP REST]
+        S7 -- No --> S9[Modo respaldo: visión por monitor serial]
+    end
+
+    SETUP --> LOOP
+
+    subgraph LOOP["loop() modular y no bloqueante con millis()"]
+        L1[leerComandosSerial: 1 Manzana, 2 Banano, 3 Naranja o JSON] --> L2
+        L2{¿Pasaron 500 ms?} -- Sí --> L3[leerSensores: peso promedio de 5 muestras + gas ADC y voltaje]
+        L2 -- No --> L4
+        L3 --> L4
+        L4{¿Pasaron 1500 ms y hay Wi-Fi?} -- Sí --> L5[POST /api/esp32/sincronizar<br/>envía peso_gramos, gas_adc, voltaje_adc,<br/>estado_esp32, alerta_enviada]
+        L4 -- No --> L8
+        L5 --> L6[Recibe fruta, porcentaje_manchas y comandos]
+        L6 --> L7[Ejecuta comandos remotos:<br/>tara, buzzer, probar_led, reiniciar_alerta]
+        L7 --> L8
+        L8[calcularNutrientesYEstado:<br/>kcal y azúcar = peso/100 × valor por 100 g] --> D1
+    end
+
+    D1{¿Peso ≤ 10 g?} -- Sí --> ESPERA[Estado ESPERA<br/>LED azul, reinicia bandera alertaEnviada]
+    D1 -- No --> D2{¿Gas menor que 1500 y manchas menor que 15 %?}
+    D2 -- Sí --> FRESCA[Estado FRESCA<br/>LED verde, 1 pitido 1200 Hz]
+    D2 -- No --> D3{¿Gas menor que 2500 y manchas menor que<br/>35 % (banano: 52 %)?}
+    D3 -- Sí --> MADURA[Estado MADURA<br/>LED amarillo, 2 pitidos 1500 Hz]
+    D3 -- No --> SOBRE[Estado SOBREMADURA<br/>LED rojo, 3 pitidos 2000 Hz]
+
+    SOBRE --> D4{¿alertaEnviada?}
+    D4 -- No --> ALERTA[Alerta por Telegram + respaldo serial<br/>alertaEnviada = true]
+    D4 -- Sí --> ACT
+
+    ESPERA --> ACT
+    FRESCA --> ACT
+    MADURA --> ACT
+    ALERTA --> ACT
+
+    ACT[controlarActuadores: LED RGB y buzzer sin bloquear] --> OLED[actualizarPantallaOLED:<br/>fruta, peso, gas, manchas, kcal, azúcar, estado]
+    OLED --> L1
