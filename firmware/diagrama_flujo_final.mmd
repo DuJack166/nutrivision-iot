@@ -21,7 +21,7 @@ flowchart TD
         L2{¿Pasaron 500 ms?} -- Sí --> L3[leerSensores: peso promedio de 5 muestras + gas ADC y voltaje]
         L2 -- No --> L4
         L3 --> L4
-        L4{¿Pasaron 3000 ms y hay Wi-Fi?} -- Sí --> L5[POST /api/esp32/sincronizar<br/>envía peso_gramos, gas_adc, voltaje_adc,<br/>estado_esp32, alerta_enviada]
+        L4{¿Pasaron 2000 ms, o 800 ms con cambio de peso > 5 g o gas > 80, y hay Wi-Fi?} -- Sí --> L5[noTone + POST /api/esp32/sincronizar<br/>envía peso_gramos, gas_adc, voltaje_adc,<br/>estado_esp32, alerta_enviada]
         L4 -- No --> L8
         L5 --> L6[Recibe fruta, porcentaje_manchas y comandos]
         L6 --> L7[Ejecuta comandos remotos:<br/>tara, buzzer, probar_led, reiniciar_alerta]
@@ -31,10 +31,10 @@ flowchart TD
 
     D1{¿Peso ≤ 10 g?} -- Sí --> ESPERA[Estado ESPERA<br/>LED azul, reinicia bandera alertaEnviada]
     D1 -- No --> D2{¿Gas menor que 1500 y manchas menor que 15 %?}
-    D2 -- Sí --> FRESCA[Estado FRESCA<br/>LED verde, 1 pitido 1200 Hz]
+    D2 -- Sí --> FRESCA[Estado FRESCA<br/>LED verde, 1 pitido 1200 Hz / 120 ms]
     D2 -- No --> D3{¿Gas menor que 2500 y manchas menor que<br/>35 % (banano: 52 %)?}
-    D3 -- Sí --> MADURA[Estado MADURA<br/>LED amarillo, 2 pitidos 1500 Hz]
-    D3 -- No --> SOBRE[Estado SOBREMADURA<br/>LED rojo, 3 pitidos 2000 Hz]
+    D3 -- Sí --> MADURA[Estado MADURA<br/>LED amarillo, 1 pitido 1500 Hz / 150 ms]
+    D3 -- No --> SOBRE[Estado SOBREMADURA<br/>LED rojo, 1 pitido 2000 Hz / 250 ms, solo al entrar]
 
     SOBRE --> D4{¿alertaEnviada?}
     D4 -- No --> ALERTA[Alerta por Telegram + respaldo serial<br/>alertaEnviada = true]

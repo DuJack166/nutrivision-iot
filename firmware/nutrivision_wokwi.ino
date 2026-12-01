@@ -12,7 +12,8 @@
  *  ¿Qué hace?
  *    1. Pesa la fruta (celda de carga + HX711) y lee el gas (MQ-135, en Wokwi
  *       un potenciómetro en GPIO34).
- *    2. Cada 3 s envía la telemetría al servidor Flask por HTTP REST
+ *    2. Cada 2 s (o a los 0,8 s si el peso o el gas cambian bastante) envía
+ *       la telemetría al servidor Flask por HTTP REST
  *       (POST /api/esp32/sincronizar) y recibe la fruta reconocida por la
  *       red neuronal, el % de manchas y los comandos remotos.
  *    3. Calcula calorías, azúcares y el estado (FRESCA / MADURA / SOBREMADURA)
@@ -36,15 +37,21 @@
 #include <UniversalTelegramBot.h>
 
 // ============================================================================
-//  1. CONFIGURACIÓN DEL USUARIO (las únicas 3 líneas que hay que editar)
+//  1. CONFIGURACIÓN DEL USUARIO
+//     La URL ya apunta al servidor desplegado en Render. Para recibir alertas
+//     en Telegram, reemplace el token y el chat ID SOLO en la copia de Wokwi
+//     (nunca en el repositorio público).
 // ============================================================================
-constexpr const char* URL_SERVIDOR = "https://TU-APP.onrender.com/api/esp32/sincronizar";
+constexpr const char* URL_SERVIDOR = "https://nutrivision-iot.onrender.com/api/esp32/sincronizar";
 constexpr const char* TOKEN_BOT_TELEGRAM = "TU_TOKEN_DE_BOTFATHER";
 constexpr const char* ID_CHAT_TELEGRAM = "TU_CHAT_ID";
 
 // Red Wi-Fi abierta que ofrece el simulador Wokwi (con salida a internet).
 constexpr const char* NOMBRE_RED_WIFI = "Wokwi-GUEST";
 constexpr const char* CLAVE_RED_WIFI = "";
+// El punto de acceso de Wokwi transmite en el canal 6: indicarlo evita que el
+// ESP32 escanee los 13 canales y la conexión es casi instantánea.
+constexpr int32_t CANAL_WIFI_WOKWI = 6;
 
 // ============================================================================
 //  2. PINES (constexpr tipado en lugar de #define: el compilador verifica el
@@ -103,23 +110,33 @@ constexpr float UMBRAL_MANCHAS_MADURA_BANANO = 52.0f;
 
 // Tiempos no bloqueantes con millis(): el loop nunca se detiene esperando.
 constexpr unsigned long INTERVALO_SENSORES_MS = 500;
-// Sincronizar cada 3 s (no cada 1,5 s): HTTPS hacia Render tarda en Wokwi y,
-// con envíos tan seguidos, aparecían errores -1. Entre envíos, sensores y OLED
-// siguen actualizándose cada 500 ms.
-constexpr unsigned long INTERVALO_SINCRONIZACION_MS = 3000;
+// Sincronización con Render:
+//   - Normal: cada 2 s.
+//   - Rápida: si el peso cambia más de 5 g o el gas más de 80 ADC respecto al
+//     último envío, se envía antes, pero nunca con menos de 0,8 s entre envíos
+//     (así mover los sensores en Wokwi se ve casi al instante en la página).
+constexpr unsigned long INTERVALO_SINCRONIZACION_MS = 2000;
+constexpr unsigned long INTERVALO_MINIMO_SINCRONIZACION_MS = 800;
+constexpr float CAMBIO_PESO_PARA_ENVIO_G = 5.0f;
+constexpr int CAMBIO_GAS_PARA_ENVIO_ADC = 80;
 constexpr unsigned long INTERVALO_REINTENTO_WIFI_MS = 10000;
 constexpr unsigned long TIEMPO_MAXIMO_CONEXION_WIFI_MS = 10000;
-constexpr uint16_t TIEMPO_ESPERA_HTTP_MS = 4000;  // http.setTimeout(4000)
+// 8 s de espera: el saludo TLS de Wokwi con Render es lento y, con menos
+// tiempo, la conexión se cortaba (errores HTTP -1 y -5).
+constexpr uint16_t TIEMPO_ESPERA_HTTP_MS = 8000;  // http.setTimeout(8000)
 constexpr unsigned long DURACION_PRUEBA_LED_MS = 2000;
 
-// Sonidos del buzzer: mismas frecuencias que usa la interfaz web.
+// Buzzer: UN solo pulso corto por evento (nunca más de 0,25 s ni en bucle).
+// Cada estado se distingue por su frecuencia y su duración. Mismos valores
+// que usa la interfaz web.
 constexpr uint16_t FRECUENCIA_FRESCA_HZ = 1200;
 constexpr uint16_t FRECUENCIA_MADURA_HZ = 1500;
 constexpr uint16_t FRECUENCIA_SOBREMADURA_HZ = 2000;
 constexpr uint16_t FRECUENCIA_PRUEBA_HZ = 2000;
-constexpr uint16_t DURACION_PITIDO_CORTO_MS = 160;
-constexpr uint16_t DURACION_PITIDO_PRUEBA_MS = 500;
-constexpr uint16_t PAUSA_ENTRE_PITIDOS_MS = 90;
+constexpr unsigned long DURACION_PITIDO_FRESCA_MS = 120;
+constexpr unsigned long DURACION_PITIDO_MADURA_MS = 150;
+constexpr unsigned long DURACION_PITIDO_SOBREMADURA_MS = 250;
+constexpr unsigned long DURACION_PITIDO_PRUEBA_MS = 200;
 
 // ============================================================================
 //  4. TABLA NUTRICIONAL (por cada 100 g, referencia USDA FoodData Central)
@@ -142,12 +159,9 @@ constexpr uint8_t CANTIDAD_FRUTAS = sizeof(TABLA_NUTRICIONAL) / sizeof(TABLA_NUT
 // ============================================================================
 enum class EstadoFruta { Espera, Fresca, Madura, Sobremadura };
 
-struct SecuenciaBuzzer {
-  uint16_t frecuenciaHz = 0;
-  uint16_t duracionPitidoMs = 0;
-  uint8_t pitidosRestantes = 0;
+struct PitidoBuzzer {
   bool estaSonando = false;
-  unsigned long proximoCambioMs = 0;
+  unsigned long finPitidoMs = 0;
 };
 
 struct EstadoSistema {
@@ -173,11 +187,13 @@ struct EstadoSistema {
   bool alertaPendiente = false;
   unsigned long finPruebaLedMs = 0;
   unsigned long inicioPruebaLedMs = 0;
-  SecuenciaBuzzer buzzer;
+  PitidoBuzzer buzzer;
 
   // Comunicación
   bool servidorConfigurado = false;
   bool ultimaSincronizacionExitosa = false;
+  float ultimoPesoEnviado = 0.0f;         // Para el disparo rápido por cambios.
+  uint16_t ultimoGasEnviado = 0;
   String bufferSerial = "";
 
   // Temporizadores (millis)
@@ -256,44 +272,37 @@ void escribirColorLed(bool rojoEncendido, bool verdeEncendido, bool azulEncendid
   digitalWrite(PIN_LED_B, azulEncendido ? HIGH : LOW);
 }
 
-void iniciarPitidos(uint16_t frecuenciaHz, uint8_t cantidadPitidos, uint16_t duracionPitidoMs) {
-  estado.buzzer.frecuenciaHz = frecuenciaHz;
-  estado.buzzer.pitidosRestantes = cantidadPitidos;
-  estado.buzzer.duracionPitidoMs = duracionPitidoMs;
+/** Apaga el buzzer de inmediato. Se llama siempre antes de cualquier
+ *  operación de red bloqueante (POST a Render, Telegram) para que el sonido
+ *  nunca se quede "pegado" mientras el ESP32 espera una respuesta. */
+void apagarBuzzer() {
+  noTone(PIN_BUZZER);
   estado.buzzer.estaSonando = false;
-  estado.buzzer.proximoCambioMs = millis();
 }
 
-void iniciarPitidosDeEstado(EstadoFruta estadoFruta) {
+/** Emite UN pulso corto. tone() recibe también la duración: así el núcleo del
+ *  ESP32 lo apaga por su cuenta aunque el loop estuviera ocupado. */
+void emitirPitido(uint16_t frecuenciaHz, unsigned long duracionMs) {
+  apagarBuzzer();
+  tone(PIN_BUZZER, frecuenciaHz, duracionMs);
+  estado.buzzer.estaSonando = true;
+  estado.buzzer.finPitidoMs = millis() + duracionMs;
+}
+
+/** Sonido de cada estado: se llama SOLO cuando el estado cambia. */
+void emitirPitidoDeEstado(EstadoFruta estadoFruta) {
   switch (estadoFruta) {
-    case EstadoFruta::Fresca: iniciarPitidos(FRECUENCIA_FRESCA_HZ, 1, DURACION_PITIDO_CORTO_MS); break;
-    case EstadoFruta::Madura: iniciarPitidos(FRECUENCIA_MADURA_HZ, 2, DURACION_PITIDO_CORTO_MS); break;
-    // Solo 2 pitidos cortos al ENTRAR en SOBREMADURA (no una alarma continua),
-    // para no interrumpir la exposición. El aviso fuerte es el LED rojo + Telegram.
-    case EstadoFruta::Sobremadura: iniciarPitidos(FRECUENCIA_SOBREMADURA_HZ, 2, DURACION_PITIDO_CORTO_MS); break;
+    case EstadoFruta::Fresca: emitirPitido(FRECUENCIA_FRESCA_HZ, DURACION_PITIDO_FRESCA_MS); break;
+    case EstadoFruta::Madura: emitirPitido(FRECUENCIA_MADURA_HZ, DURACION_PITIDO_MADURA_MS); break;
+    case EstadoFruta::Sobremadura: emitirPitido(FRECUENCIA_SOBREMADURA_HZ, DURACION_PITIDO_SOBREMADURA_MS); break;
     default: break;
   }
 }
 
-/** Avanza la secuencia de pitidos sin bloquear (máquina de estados con millis). */
+/** Apaga el pulso explícitamente con noTone() cuando se cumple su duración. */
 void actualizarBuzzer() {
-  SecuenciaBuzzer& buzzer = estado.buzzer;
-  if (buzzer.pitidosRestantes == 0 && !buzzer.estaSonando) {
-    return;
-  }
-  const unsigned long ahora = millis();
-  if (ahora < buzzer.proximoCambioMs) {
-    return;
-  }
-  if (buzzer.estaSonando) {
-    noTone(PIN_BUZZER);
-    buzzer.estaSonando = false;
-    buzzer.pitidosRestantes--;
-    buzzer.proximoCambioMs = ahora + PAUSA_ENTRE_PITIDOS_MS;
-  } else {
-    tone(PIN_BUZZER, buzzer.frecuenciaHz);
-    buzzer.estaSonando = true;
-    buzzer.proximoCambioMs = ahora + buzzer.duracionPitidoMs;
+  if (estado.buzzer.estaSonando && millis() >= estado.buzzer.finPitidoMs) {
+    apagarBuzzer();
   }
 }
 
@@ -334,6 +343,7 @@ void enviarAlertaTelegram() {
   mensaje += "Sugerencia: revisar olor, textura y aspecto antes de consumirla. ";
   mensaje += "Este aviso combina indicadores indirectos y no reemplaza la inspeccion directa.";
 
+  apagarBuzzer();  // El envío HTTPS a Telegram bloquea unos segundos.
   const bool enviado = botTelegram.sendMessage(ID_CHAT_TELEGRAM, mensaje, "");
   Serial.println(enviado ? F("[Telegram] Alerta enviada.") : F("[Telegram] Error al enviar la alerta."));
 }
@@ -352,7 +362,7 @@ void ejecutarComandoRemoto(const String& comando) {
   if (comando == "tara") {
     balanza.tare(MUESTRAS_PROMEDIO_HX711);  // El peso actual pasa a ser el nuevo cero.
   } else if (comando == "buzzer") {
-    iniciarPitidos(FRECUENCIA_PRUEBA_HZ, 1, DURACION_PITIDO_PRUEBA_MS);
+    emitirPitido(FRECUENCIA_PRUEBA_HZ, DURACION_PITIDO_PRUEBA_MS);
   } else if (comando == "probar_led") {
     estado.inicioPruebaLedMs = millis();
     estado.finPruebaLedMs = estado.inicioPruebaLedMs + DURACION_PRUEBA_LED_MS;
@@ -391,7 +401,7 @@ void procesarLineaSerial(const String& linea) {
 // ---------------------------------------------------------------- Wi-Fi
 void conectarWifi() {
   WiFi.mode(WIFI_STA);
-  WiFi.begin(NOMBRE_RED_WIFI, CLAVE_RED_WIFI);
+  WiFi.begin(NOMBRE_RED_WIFI, CLAVE_RED_WIFI, CANAL_WIFI_WOKWI);  // Canal 6 de Wokwi.
   Serial.print(F("Conectando a Wi-Fi"));
   const unsigned long inicio = millis();
   // Única espera bloqueante del programa: ocurre solo una vez en setup().
@@ -445,15 +455,36 @@ void leerSensores() {
   estado.voltajeAdc = estado.gasAdc * VOLTAJE_REFERENCIA_ADC / VALOR_MAXIMO_ADC;
 }
 
-/** Cada 3 s: POST con la telemetría; aplica la visión y los comandos. */
+/** true si el peso o el gas cambiaron lo suficiente desde el último envío. */
+bool hayCambioImportanteEnSensores() {
+  const bool cambioPeso = fabsf(estado.pesoGramos - estado.ultimoPesoEnviado) > CAMBIO_PESO_PARA_ENVIO_G;
+  const int diferenciaGas = static_cast<int>(estado.gasAdc) - static_cast<int>(estado.ultimoGasEnviado);
+  const bool cambioGas = abs(diferenciaGas) > CAMBIO_GAS_PARA_ENVIO_ADC;
+  return cambioPeso || cambioGas;
+}
+
+/** Decide si toca enviar: cada 2 s, o desde los 0,8 s si hubo un cambio importante. */
+bool tocaSincronizar() {
+  const unsigned long transcurridoMs = millis() - estado.ultimaSincronizacionMs;
+  if (transcurridoMs >= INTERVALO_SINCRONIZACION_MS) {
+    return true;
+  }
+  return transcurridoMs >= INTERVALO_MINIMO_SINCRONIZACION_MS && hayCambioImportanteEnSensores();
+}
+
+/** POST con la telemetría; aplica la visión y los comandos. */
 void sincronizarConServidor() {
   mantenerWifi();
   if (!estado.servidorConfigurado || WiFi.status() != WL_CONNECTED) {
     return;
   }
-  if (!tocaEjecutar(estado.ultimaSincronizacionMs, INTERVALO_SINCRONIZACION_MS)) {
+  // Si hay un pitido en curso (máx. 0,25 s) se espera a que termine, para no
+  // cortarlo; luego se envía.
+  if (estado.buzzer.estaSonando || !tocaSincronizar()) {
     return;
   }
+  estado.ultimoPesoEnviado = estado.pesoGramos;
+  estado.ultimoGasEnviado = estado.gasAdc;
 
   JsonDocument telemetria;
   telemetria["peso_gramos"] = estado.pesoGramos;
@@ -467,7 +498,7 @@ void sincronizarConServidor() {
   // HTTPS hacia Render: setInsecure() omite la verificación del certificado
   // (aceptable en un prototipo académico; en producción se fija el CA raíz).
   // Los clientes son "static" para REUTILIZAR la conexión (keep-alive): abrir
-  // una sesión TLS nueva cada 3 s bloquearía el ESP32 cerca de 1 s.
+  // una sesión TLS nueva en cada envío bloquearía el ESP32 cerca de 1 s.
   static WiFiClientSecure clienteSeguro;
   static WiFiClient clientePlano;
   HTTPClient peticion;
@@ -479,14 +510,23 @@ void sincronizarConServidor() {
   } else {
     peticion.begin(clientePlano, URL_SERVIDOR);
   }
-  peticion.setTimeout(TIEMPO_ESPERA_HTTP_MS);
+  peticion.setConnectTimeout(TIEMPO_ESPERA_HTTP_MS);  // Conexión + saludo TLS.
+  peticion.setTimeout(TIEMPO_ESPERA_HTTP_MS);         // Espera de la respuesta.
   peticion.addHeader("Content-Type", "application/json");
 
+  apagarBuzzer();  // Nunca dejar el buzzer sonando mientras se espera a Render.
   const int codigoHttp = peticion.POST(cuerpoPeticion);
+  // El intervalo se cuenta desde que TERMINA la petición: si Render tarda,
+  // el siguiente envío no sale encima del anterior.
+  estado.ultimaSincronizacionMs = millis();
   estado.ultimaSincronizacionExitosa = (codigoHttp == 200);
   if (codigoHttp != 200) {
     Serial.printf("[HTTP] Error de sincronizacion: %d\n", codigoHttp);
     peticion.end();
+    // Tras un -1 o -5 la conexión reutilizada queda inservible: se cierra para
+    // que el próximo envío abra una limpia.
+    clienteSeguro.stop();
+    clientePlano.stop();
     return;
   }
 
@@ -538,10 +578,11 @@ void calcularNutrientesYEstado() {
   estado.estadoActual = clasificarEstado(
       estado.pesoGramos, estado.gasAdc, estado.porcentajeManchas, estado.frutaDetectada);
 
-  // Los pitidos suenan UNA sola vez, en el instante en que cambia el estado
-  // (p. ej. estadoAnterior != SOBREMADURA y estadoActual == SOBREMADURA).
+  // El pitido suena UNA sola vez, en el instante en que cambia el estado
+  // (p. ej. estadoAnterior != SOBREMADURA y estadoActual == SOBREMADURA);
+  // mientras el estado se mantiene, el buzzer queda en silencio.
   if (estado.estadoActual != estado.estadoAnterior) {
-    iniciarPitidosDeEstado(estado.estadoActual);
+    emitirPitidoDeEstado(estado.estadoActual);
     Serial.printf("[Estado] %s -> %s\n", nombreEstado(estado.estadoAnterior), nombreEstado(estado.estadoActual));
   }
   // Al retirar la fruta termina el "evento": la próxima podrá alertar.

@@ -15,14 +15,15 @@ import { crearGraficas, actualizarGraficas } from "./graficas.js";
 
 const INTERVALO_CONSULTA_MS = 1000;
 
-// Frecuencias del buzzer (las mismas que usa el firmware del ESP32).
-// Cada estado tiene además un número de pitidos para distinguirlo de oído.
+// Buzzer: UN solo pulso corto por evento, con la misma frecuencia y duración
+// que el firmware del ESP32. Ningún sonido pasa de 0,25 s.
 const SONIDOS_BUZZER = {
-  FRESCA:      { frecuenciaHz: 1200, pitidos: 1, duracionMs: 160 },
-  MADURA:      { frecuenciaHz: 1500, pitidos: 2, duracionMs: 160 },
-  SOBREMADURA: { frecuenciaHz: 2000, pitidos: 2, duracionMs: 160 },
-  PRUEBA:      { frecuenciaHz: 2000, pitidos: 1, duracionMs: 500 },
+  FRESCA:      { frecuenciaHz: 1200, duracionMs: 120 },
+  MADURA:      { frecuenciaHz: 1500, duracionMs: 150 },
+  SOBREMADURA: { frecuenciaHz: 2000, duracionMs: 250 },
+  PRUEBA:      { frecuenciaHz: 2000, duracionMs: 200 },
 };
+const DURACION_MAXIMA_SONIDO_S = 0.25;
 const CLAVE_AUDIO_GUARDADA = "nutrivision_audio_activo";
 
 const estadoInterfaz = {
@@ -57,31 +58,27 @@ function obtenerContextoAudio() {
   return audio.contexto;
 }
 
-/** Emite el patrón de pitidos de un estado ("FRESCA", "MADURA", ...). */
+/** Emite el pitido corto de un estado ("FRESCA", "MADURA", ...). */
 function sonarBuzzer(tipo) {
   const sonido = SONIDOS_BUZZER[tipo];
   if (!audio.activo || !sonido) return;
   const contexto = obtenerContextoAudio();
   if (!contexto) return;
 
-  const duracion = sonido.duracionMs / 1000;
-  const pausa = 0.09;
-  const inicio = contexto.currentTime + 0.02;
-  for (let i = 0; i < sonido.pitidos; i++) {
-    const t0 = inicio + i * (duracion + pausa);
-    const oscilador = contexto.createOscillator();
-    const volumen = contexto.createGain();
-    oscilador.type = "square";
-    oscilador.frequency.value = sonido.frecuenciaHz;
-    // Envolvente corta para evitar "clics" al encender y apagar.
-    volumen.gain.setValueAtTime(0, t0);
-    volumen.gain.linearRampToValueAtTime(0.06, t0 + 0.01);
-    volumen.gain.setValueAtTime(0.06, t0 + duracion - 0.02);
-    volumen.gain.linearRampToValueAtTime(0, t0 + duracion);
-    oscilador.connect(volumen).connect(contexto.destination);
-    oscilador.start(t0);
-    oscilador.stop(t0 + duracion + 0.01);
-  }
+  const duracion = Math.min(sonido.duracionMs / 1000, DURACION_MAXIMA_SONIDO_S);
+  const t0 = contexto.currentTime + 0.02;
+  const oscilador = contexto.createOscillator();
+  const volumen = contexto.createGain();
+  oscilador.type = "square";
+  oscilador.frequency.value = sonido.frecuenciaHz;
+  // Envolvente corta para evitar "clics" al encender y apagar.
+  volumen.gain.setValueAtTime(0, t0);
+  volumen.gain.linearRampToValueAtTime(0.06, t0 + 0.01);
+  volumen.gain.setValueAtTime(0.06, t0 + duracion - 0.02);
+  volumen.gain.linearRampToValueAtTime(0, t0 + duracion);
+  oscilador.connect(volumen).connect(contexto.destination);
+  oscilador.start(t0);
+  oscilador.stop(t0 + duracion);  // El oscilador se detiene justo al terminar.
 }
 
 function configurarAudio() {
