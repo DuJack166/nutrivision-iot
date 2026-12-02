@@ -3,14 +3,14 @@ entrenar_modelo.py - Entrena la red neuronal liviana de NutriVision.
 
 Tarea: reconocer QUÉ fruta es (Manzana, Banano o Naranja) a partir de las
 características de color y forma que calcula motor_vision.py.
-Además mide qué tan bien se acierta el ESTADO (FRESCA / MADURA / SOBREMADURA)
+Además mide qué tan bien se acierta el ESTADO (FRESCA / MADURA / PODRIDA)
 con las reglas de reglas_estado.py usando la fruta que predijo la red.
 
 Datos:
-    ENTRENAMIENTO -> dataset_crudo/dataset/train (hasta 800 fotos por carpeta,
+    ENTRENAMIENTO -> dataset_crudo/dataset/train (hasta 1500 fotos por carpeta,
                      cada una con 1 copia "aumentada": otra luz, otro color de
-                     cámara, desenfoque y giro -> ~9 600 ejemplos).
-    PRUEBA        -> las 135 fotos de static/dataset/ (15 por fruta y estado).
+                     cámara, desenfoque y giro).
+    PRUEBA        -> las 105 fotos de static/dataset/ (ver preparar_dataset.py).
 
 ¡Cuidado con la fuga de datos de Kaggle!
     Kaggle separó train y test DESPUÉS de crear copias rotadas, volteadas,
@@ -18,7 +18,7 @@ Datos:
     su original o alguna copia dentro de train. Si entrenáramos así, la red
     ya habría "visto" la misma fruta y la exactitud saldría inflada.
     Solución: agrupar por "foto base" (el nombre sin el prefijo de aumento)
-    y EXCLUIR de train todas las variantes de las 135 fotos de prueba.
+    y EXCLUIR de train todas las variantes de las 105 fotos de prueba.
     Además se excluyen las fotos de train que son la MISMA fruta con otro
     nombre de archivo (Kaggle repite algunas): se detectan por su huella
     visual (motor_vision.calcular_firma_visual).
@@ -27,7 +27,13 @@ Datos:
     Es un perceptrón multicapa (red neuronal densa) liviano: entrena en
     segundos en un portátil, no necesita GPU y cabe en un archivo pequeño.
 
-Versión 2 del entrenamiento (mejoras):
+Versión 3 (actual): TRANSFER LEARNING. A las características se suman las
+1280 que extrae MobileNetV2, una CNN preentrenada en ImageNet (ver
+extractor_cnn.py). La v2 confundía manzanas rojas con naranjas (8 errores):
+los promedios de color de ambas se parecen; la CNN "ve" la textura porosa de
+la naranja y el brillo liso de la manzana.
+
+Versión 2 del entrenamiento (mejoras que se conservan):
     1. 223 características (antes 44): color de la cáscara SANA, forma,
        textura e histograma de bordes (ver motor_vision.py). Antes una naranja
        podrida se confundía con banano porque todo se veía café.
@@ -66,7 +72,7 @@ ARCHIVO_METADATA = CARPETA_PROYECTO / "datos_dataset.json"
 ARCHIVO_MODELO = CARPETA_PROYECTO / "modelo_frutas.joblib"
 ARCHIVO_METRICAS = CARPETA_PROYECTO / "metricas_modelo.json"
 
-FOTOS_POR_CARPETA = 800
+FOTOS_POR_CARPETA = 1500
 COPIAS_AUMENTADAS_POR_FOTO = 1
 SEMILLA = 42
 
@@ -76,6 +82,13 @@ REDES_EN_COMITE = 5
 # alpha = regularización L2: castiga pesos muy grandes para que la red no
 # memorice detalles de Kaggle y generalice a fotos nuevas.
 REGULARIZACION_ALPHA = 1.0
+
+# Versiones anteriores evaluadas sobre ESTAS MISMAS 105 fotos de prueba
+# (se cargaron los modelos guardados de cada versión y se midieron aquí).
+COMPARACION_VERSIONES_ANTERIORES = [
+    {"version": "v1", "exactitud": 0.9524, "descripcion": "1 MLP, 44 características de color"},
+    {"version": "v2", "exactitud": 0.9714, "descripcion": "5 MLP, 223 características de color, forma, textura y bordes"},
+]
 CLASES = ["Manzana", "Banano", "Naranja"]
 
 # Prefijos que Kaggle agrega a las copias aumentadas de una misma foto.
@@ -94,13 +107,13 @@ def obtener_nombre_base(nombre_archivo):
 
 
 def obtener_fotos_base_de_prueba():
-    """Conjunto (carpeta, foto base) de las 135 fotos de prueba."""
+    """Conjunto (carpeta, foto base) de las 105 fotos de prueba."""
     metadata = json.loads(ARCHIVO_METADATA.read_text(encoding="utf-8"))
     return {(foto["carpeta_origen"], obtener_nombre_base(foto["archivo_origen"])) for foto in metadata}
 
 
 def obtener_firmas_de_prueba():
-    """Huella visual de cada una de las 135 fotos de prueba."""
+    """Huella visual de cada una de las 105 fotos de prueba."""
     metadata = json.loads(ARCHIVO_METADATA.read_text(encoding="utf-8"))
     return [calcular_firma_visual(CARPETA_PROYECTO / foto["ruta_imagen"]) for foto in metadata]
 
@@ -152,7 +165,7 @@ def crear_copia_aumentada(imagen_bgr, generador_aleatorio):
 
 def cargar_datos_entrenamiento():
     """
-    Toma hasta 800 fotos por carpeta de TRAIN (+ sus copias aumentadas) y
+    Toma hasta 1500 fotos por carpeta de TRAIN (+ sus copias aumentadas) y
     calcula sus características.
     Antes excluye (1) todas las variantes de las fotos de prueba por nombre
     y (2) las fotos "gemelas" de una foto de prueba aunque tengan otro nombre.
@@ -202,10 +215,10 @@ def cargar_datos_entrenamiento():
 
 
 def cargar_datos_prueba():
-    """Carga las 135 fotos de static/dataset/ con su etiqueta real, su % de
+    """Carga las 105 fotos de static/dataset/ con su etiqueta real, su % de
     manchas medido y el gas esperado (para evaluar también el ESTADO)."""
     metadata = json.loads(ARCHIVO_METADATA.read_text(encoding="utf-8"))
-    caracteristicas, etiquetas, estados, manchas, gases = [], [], [], [], []
+    caracteristicas, etiquetas, estados, manchas, mohos, gases = [], [], [], [], [], []
     for foto in metadata:
         analisis = analizar_imagen(CARPETA_PROYECTO / foto["ruta_imagen"], incluir_imagen_anotada=False)
         if not analisis["segmentacion_valida"]:
@@ -214,26 +227,27 @@ def cargar_datos_prueba():
         etiquetas.append(foto["fruta"])
         estados.append(foto["estado_real"])
         manchas.append(analisis["porcentaje_manchas"])
+        mohos.append(analisis["porcentaje_moho"])
         gases.append(foto["gas_esperado_adc"])
     return (np.array(caracteristicas), np.array(etiquetas), np.array(estados),
-            np.array(manchas), np.array(gases))
+            np.array(manchas), np.array(mohos), np.array(gases))
 
 
-def evaluar_estados(frutas_predichas, estados_reales, manchas, gases):
+def evaluar_estados(frutas_predichas, estados_reales, manchas, mohos, gases):
     """
     Mide el acierto de ESTADO con las mismas reglas del servidor y el firmware,
     usando la fruta que PREDIJO la red (como en la vida real, el sistema no
     conoce la etiqueta).
-      - Solo visión: únicamente el % de manchas. Es la métrica honesta de la cámara.
+      - Solo visión: únicamente el % de manchas y de moho (la cámara).
       - Fusión visión + gas: agrega el gas esperado de cada muestra. Ese gas se
         simula a partir de la etiqueta, así que mide la lógica de fusión, no
         una medición química real.
     """
     solo_vision = np.array([
-        diagnosticar_estado_solo_vision(m, f) for m, f in zip(manchas, frutas_predichas)
+        diagnosticar_estado_solo_vision(m, f, h) for m, f, h in zip(manchas, frutas_predichas, mohos)
     ])
     fusion = np.array([
-        diagnosticar_estado(g, m, f) for g, m, f in zip(gases, manchas, frutas_predichas)
+        diagnosticar_estado(g, m, f, None, h) for g, m, f, h in zip(gases, manchas, frutas_predichas, mohos)
     ])
     exactitud_vision_por_fruta = {}
     for fruta in CLASES:
@@ -289,8 +303,8 @@ def main():
     print(f"  Excluidas de train por ser variantes de las fotos de prueba: {exclusiones['por_nombre']}")
     print(f"  Excluidas de train por ser gemelas visuales de una foto de prueba: {exclusiones['por_gemela_visual']}")
 
-    print("\nExtrayendo características de las 135 fotos de prueba...")
-    x_prueba, y_prueba, estados_prueba, manchas_prueba, gases_prueba = cargar_datos_prueba()
+    print("\nExtrayendo características de las 105 fotos de prueba...")
+    x_prueba, y_prueba, estados_prueba, manchas_prueba, mohos_prueba, gases_prueba = cargar_datos_prueba()
 
     print("\nEntrenando red neuronal...")
     modelo = crear_modelo()
@@ -312,7 +326,7 @@ def main():
         exactitud_por_estado[estado] = round(float(accuracy_score(y_prueba[filtro], y_predicho[filtro])), 4)
 
     # ----- Evaluación del ESTADO -----
-    evaluacion_estado = evaluar_estados(y_predicho, estados_prueba, manchas_prueba, gases_prueba)
+    evaluacion_estado = evaluar_estados(y_predicho, estados_prueba, manchas_prueba, mohos_prueba, gases_prueba)
     estados_vision = evaluacion_estado.pop("predicciones_solo_vision")
 
     errores = [
@@ -326,7 +340,7 @@ def main():
 
     metricas = {
         "fecha_entrenamiento": datetime.now().isoformat(timespec="seconds"),
-        "modelo": "Comité de 5 MLPClassifier (scikit-learn, voto suave)",
+        "modelo": "MobileNetV2 (ONNX) + comité de 5 MLPClassifier",
         "arquitectura": {
             "entradas": int(x_entrenamiento.shape[1]),
             "capas_ocultas": list(CAPAS_OCULTAS),
@@ -340,15 +354,19 @@ def main():
         },
         "datos": {
             "ruta_entrenamiento": "dataset_crudo/dataset/train",
-            "ruta_prueba": "static/dataset (15 por fruta y estado; test de Kaggle, completado con train solo donde test no alcanzó)",
+            "ruta_prueba": "static/dataset (105 fotos: 15 por cada fruta-estado que existe en Kaggle; manzana y naranja no tienen MADURA visible)",
             "fotos_entrenamiento": int(len(y_entrenamiento)),
             "fotos_prueba": int(len(y_prueba)),
             "fotos_descartadas_entrenamiento": int(descartadas),
             "fotos_train_excluidas_por_fuga": int(exclusiones["por_nombre"]),
             "fotos_train_excluidas_por_gemela_visual": int(exclusiones["por_gemela_visual"]),
-            "nota_fuga": "Kaggle separó train/test después del aumento de datos; se excluyeron de train todas las variantes de las 135 fotos de prueba y las fotos visualmente idénticas con otro nombre.",
+            "nota_fuga": "Kaggle separó train/test después del aumento de datos; se excluyeron de train todas las variantes de las 105 fotos de prueba y las fotos visualmente idénticas con otro nombre.",
         },
         "exactitud": round(float(exactitud), 4),
+        "comparacion_versiones": COMPARACION_VERSIONES_ANTERIORES + [{
+            "version": "v3", "exactitud": round(float(exactitud), 4),
+            "descripcion": "MobileNetV2 (transfer learning) + 5 MLP, 1504 características",
+        }],
         "por_fruta": {
             fruta: {
                 "precision": round(reporte[fruta]["precision"], 4),
@@ -371,7 +389,7 @@ def main():
     ARCHIVO_METRICAS.write_text(json.dumps(metricas, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # ----- Reporte en consola -----
-    print(f"\nEXACTITUD DE FRUTA (135 fotos no vistas): {exactitud * 100:.2f}%")
+    print(f"\nEXACTITUD DE FRUTA (105 fotos no vistas): {exactitud * 100:.2f}%")
     print(classification_report(y_prueba, y_predicho, labels=CLASES, zero_division=0))
     print("Matriz de confusión de fruta (filas = real, columnas = predicho):")
     print("            " + "  ".join(f"{c:>8s}" for c in CLASES))

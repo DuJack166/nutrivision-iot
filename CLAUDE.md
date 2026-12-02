@@ -6,7 +6,7 @@ Construye todo el proyecto de forma súper clara, bien organizada, fácil de ent
 
 Ejecuta en este orden:
 
-1. Revisa la estructura real dentro de `/dataset_crudo/` y crea `preparar_dataset.py` para seleccionar automáticamente exactamente 20 fotos de cada una de las 6 categorías (manzanas frescas, manzanas podridas, bananos frescos, bananos podridos, naranjas frescas y naranjas podridas = 120 fotos en total), redimensionarlas en `static/dataset/` y generar `datos_dataset.json` clasificando las podridas entre MADURA (manchas moderadas) y SOBREMADURA (deterioro alto). Ejecuta el script y verifica que queden las 120 fotos listas. Agrega `dataset_crudo/` a `.gitignore`.
+1. Revisa la estructura real dentro de `/dataset_crudo/` y crea `preparar_dataset.py` para seleccionar automáticamente exactamente 20 fotos de cada una de las 6 categorías (manzanas frescas, manzanas podridas, bananos frescos, bananos podridos, naranjas frescas y naranjas podridas = 120 fotos en total), redimensionarlas en `static/dataset/` y generar `datos_dataset.json` clasificando las podridas entre MADURA (manchas moderadas) y PODRIDA (deterioro alto). Ejecuta el script y verifica que queden las 120 fotos listas. Agrega `dataset_crudo/` a `.gitignore`.
 
 2. Crea `motor_vision.py` (extracción de características HSV/forma + cálculo real de `porcentaje_manchas` + imagen procesada en base64) y `entrenar_modelo.py` para entrenar la red neuronal liviana (`MLPClassifier` de `scikit-learn`) sobre las 3 frutas. Ejecuta `entrenar_modelo.py`, guarda `modelo_frutas.joblib` y `metricas_modelo.json`, y muéstrame la precisión (accuracy) obtenida.
 

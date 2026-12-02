@@ -21,7 +21,7 @@
   --espera: #60a5fa;
   --fresca: #34d399;
   --madura: #fbbf24;
-  --sobremadura: #f87171;
+  --podrida: #f87171;
   --acento: #a3e635;
 
   --radio: 14px;
@@ -154,7 +154,7 @@ main { padding: 22px 28px 40px; max-width: 1600px; margin: 0 auto; }
 .espera, .tara { color: var(--espera); }
 .fresca { color: var(--fresca); }
 .madura { color: var(--madura); }
-.sobremadura { color: var(--sobremadura); }
+.podrida { color: var(--podrida); }
 
 .aviso-modo {
   position: absolute; bottom: 12px; left: 12px; z-index: 2; pointer-events: none;
@@ -209,7 +209,7 @@ figcaption { font-size: 12px; color: var(--texto-tenue); margin-top: 6px; displa
 .veredicto span { font-size: 12px; color: var(--texto-suave); }
 .veredicto strong { font-family: var(--fuente-mono); letter-spacing: .06em; }
 .veredicto.acierto { border-color: rgba(52,211,153,.45); background: rgba(52,211,153,.09); color: var(--fresca); }
-.veredicto.error { border-color: rgba(248,113,113,.45); background: rgba(248,113,113,.09); color: var(--sobremadura); }
+.veredicto.error { border-color: rgba(248,113,113,.45); background: rgba(248,113,113,.09); color: var(--podrida); }
 .veredicto.sin-referencia { color: var(--texto-suave); }
 
 /* Gráficas */
@@ -291,7 +291,7 @@ figcaption { font-size: 12px; color: var(--texto-tenue); margin-top: 6px; displa
 .tabla-objetivos td:first-child { width: 36%; }
 .tabla-objetivos td:last-child { white-space: nowrap; }
 .ok { color: var(--fresca); }
-.fallo { color: var(--sobremadura); }
+.fallo { color: var(--podrida); }
 
 .sello { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; border: 1px solid currentColor; }
 .sello.cumplido { color: var(--fresca); background: rgba(52,211,153,.08); }
@@ -323,7 +323,7 @@ figcaption { font-size: 12px; color: var(--texto-tenue); margin-top: 6px; displa
   border-radius: 10px; padding: 10px 14px; max-width: 360px; box-shadow: var(--sombra);
   animation: entrar-aviso .22s ease-out;
 }
-.aviso.error { border-left-color: var(--sobremadura); }
+.aviso.error { border-left-color: var(--podrida); }
 @keyframes entrar-aviso { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 
 /* ------------------------------ Adaptable ------------------------------ */
@@ -361,10 +361,17 @@ figcaption { font-size: 12px; color: var(--texto-tenue); margin-top: 6px; displa
 .telegram-cabecera small { display: block; font-size: 11px; color: var(--texto-tenue); }
 .telegram-punto { width: 8px; height: 8px; border-radius: 50%; background: var(--texto-tenue); flex: none; }
 .telegram-punto.activo { background: var(--fresca); box-shadow: 0 0 0 3px rgba(52,211,153,.18); }
-.telegram-punto.error { background: var(--sobremadura); }
+.telegram-punto.error { background: var(--podrida); }
 
 /* Píldora de tiempo real: destello cada vez que llega un dato por MQTT */
 #pildora-tiempo-real.conectado { color: #38bdf8; border-color: rgba(56,189,248,.35); background: rgba(56,189,248,.08); }
 #pildora-tiempo-real.latido .punto { animation: none; transform: scale(1.6); transition: transform .05s; }
 #pildora-tiempo-real .punto { transition: transform .35s ease-out; }
 .boton-audio .texto-audio { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+/* Aptitud para el consumo bajo la etiqueta de estado */
+.aptitud { display: block; font-size: 10.5px; font-family: var(--fuente); font-weight: 600; margin-top: 2px; color: var(--texto-tenue); }
+.aptitud.podrida { color: var(--podrida); }
+.aptitud.fresca { color: var(--fresca); }
+.aptitud.madura { color: var(--madura); }
+.lectura .aptitud { grid-column: 1 / -1; }

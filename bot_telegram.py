@@ -13,7 +13,7 @@ recomendaciones e íconos). Esta versión lo convierte en un bot INTERACTIVO:
          ⏰ Recordatorios, 📈 Resumen, 🔔 Alertas, ❓ Ayuda.
     2. AVISA solo (notificaciones automáticas):
          - Reporte con foto cada vez que se analiza una fruta.
-         - Alerta cuando una fruta pasa a SOBREMADURA (y la confirmación del ESP32).
+         - Alerta cuando una fruta pasa a PODRIDA (y la confirmación del ESP32).
          - Cuando el ESP32 de Wokwi se conecta o se desconecta.
     3. RECUERDA: crea un recordatorio de consumo según el estado de la fruta
        y permite crear recordatorios propios: /recordar 10 revisar el banano
@@ -56,14 +56,14 @@ SEGUNDOS_MINIMOS_ENTRE_REPORTES = 6    # anti-spam de reportes automáticos
 
 MODOS_NOTIFICACION = {
     "todas": "Todas: cada fruta analizada, alertas y conexión del ESP32",
-    "criticas": "Solo críticas: SOBREMADURA y alertas del ESP32",
+    "criticas": "Solo críticas: PODRIDA y alertas del ESP32",
     "silencio": "Silencio: el bot solo responde cuando le escribes",
 }
 
 # Demora de los recordatorios automáticos según el estado de la fruta.
 # Modo DEMO (para la sustentación): minutos. Modo real: horas.
-DEMORA_RECORDATORIO_DEMO_S = {"FRESCA": 5 * 60, "MADURA": 2 * 60, "SOBREMADURA": 60}
-DEMORA_RECORDATORIO_REAL_S = {"FRESCA": 48 * 3600, "MADURA": 12 * 3600, "SOBREMADURA": 3600}
+DEMORA_RECORDATORIO_DEMO_S = {"FRESCA": 5 * 60, "MADURA": 2 * 60, "PODRIDA": 60}
+DEMORA_RECORDATORIO_REAL_S = {"FRESCA": 48 * 3600, "MADURA": 12 * 3600, "PODRIDA": 3600}
 
 # Ingesta de referencia para poner la porción en contexto.
 CALORIAS_DIARIAS_REFERENCIA = 2000      # dieta de referencia de etiquetado
@@ -84,25 +84,31 @@ def configurado():
 # 2. Tablas del reporte (aporte del compañero)
 # ---------------------------------------------------------------------------
 TIEMPOS_CONSERVACION = {
-    "Manzana": {"FRESCA": "3 a 5 días", "MADURA": "1 a 2 días", "SOBREMADURA": "6 a 24 horas"},
-    "Banano": {"FRESCA": "3 a 4 días", "MADURA": "1 a 2 días", "SOBREMADURA": "4 a 12 horas"},
-    "Naranja": {"FRESCA": "5 a 7 días", "MADURA": "2 a 3 días", "SOBREMADURA": "6 a 24 horas"},
+    "Manzana": {"FRESCA": "3 a 5 días", "MADURA": "1 a 2 días", "PODRIDA": "no consumir"},
+    "Banano": {"FRESCA": "3 a 4 días", "MADURA": "1 a 2 días", "PODRIDA": "no consumir"},
+    "Naranja": {"FRESCA": "5 a 7 días", "MADURA": "2 a 3 días", "PODRIDA": "no consumir"},
 }
 
 RECOMENDACIONES = {
     "FRESCA": "Consérvala en un lugar fresco y ventilado. Puedes guardarla unos días más.",
     "MADURA": "Está en su mejor punto de sabor: lo ideal es consumirla pronto.",
-    "SOBREMADURA": "Revísala con cuidado (olor, textura, moho). Si hay signos de deterioro, descártala.",
+    "PODRIDA": "Tiene moho o descomposición: descártala y sepárala de las demás frutas (el moho se propaga).",
 }
 
 TITULOS = {
     "FRESCA": "📋 REPORTE DE ANÁLISIS",
     "MADURA": "⚠️ AVISO PREVENTIVO",
-    "SOBREMADURA": "🚨 ALERTA DE SOBREMADURACIÓN",
+    "PODRIDA": "🚫 FRUTA PODRIDA · NO APTA PARA EL CONSUMO",
 }
 
 ICONOS_FRUTA = {"Manzana": "🍎", "Banano": "🍌", "Naranja": "🍊"}
-ICONOS_ESTADO = {"FRESCA": "🟢", "MADURA": "🟡", "SOBREMADURA": "🔴", "ESPERA": "⚪", "TARA APLICADA": "⚪"}
+APTITUD_CONSUMO = {
+    "FRESCA": "✅ Apta para el consumo",
+    "MADURA": "✅ Apta: consumir pronto",
+    "PODRIDA": "⛔ <b>NO APTA PARA EL CONSUMO</b>",
+}
+
+ICONOS_ESTADO = {"FRESCA": "🟢", "MADURA": "🟡", "PODRIDA": "🔴", "ESPERA": "⚪", "TARA APLICADA": "⚪"}
 
 # Botones del menú fijo -> comando que ejecutan.
 BOTONES_MENU = {
@@ -269,15 +275,18 @@ def formatear_reporte(reporte, titulo=None):
         f"{ICONOS_FRUTA.get(fruta, '🍏')} <b>{_e(fruta)}</b> · {reporte['peso']:.1f} g",
         f"{ICONOS_ESTADO.get(estado, '⚪')} Estado: <b>{_e(estado)}</b>",
         f"🧠 Red neuronal: {reporte['confianza']:.1f} % de confianza",
-        f"🔍 Manchas: {reporte['manchas']:.1f} %   💨 Gas: {reporte['gas_adc']} ADC ({reporte['voltaje']:.2f} V)",
+        f"🔍 Manchas: {reporte['manchas']:.1f} % · 🦠 Moho: {reporte.get('moho', 0):.1f} %",
+        f"💨 Gas MQ-135: {reporte['gas_adc']} ADC ({reporte['voltaje']:.2f} V)",
     ]
     if reporte.get("fruta_real"):
         acierto = "✅" if reporte["fruta_real"] == fruta else "❌"
         lineas.append(f"🏷 Etiqueta del dataset: {_e(reporte['fruta_real'])} {_e(reporte['estado_real'])} {acierto}")
     lineas += [
         "",
+        APTITUD_CONSUMO.get(estado, ""),
         f"🔥 {reporte['calorias']:.1f} kcal · 🍬 {reporte['azucares']:.1f} g de azúcar",
-        f"⏳ Consumir en: <b>{_e(tiempo)}</b> (orientativo)",
+        (f"⏳ Consumir en: <b>{_e(tiempo)}</b> (orientativo)" if estado != "PODRIDA"
+         else "🗑 Descartar: no la consumas."),
         f"💡 {_e(RECOMENDACIONES.get(estado, 'Se requiere una revisión adicional.'))}",
         "",
         f"<i>📡 {_e(_nombre_fuente(reporte['modo']))} · prototipo académico UTP</i>",
@@ -322,6 +331,9 @@ def formatear_nutricion(reporte):
     """Calorías y azúcares en contexto de la dieta diaria."""
     porcentaje_calorias = 100 * reporte["calorias"] / CALORIAS_DIARIAS_REFERENCIA
     porcentaje_azucar = 100 * reporte["azucares"] / AZUCAR_DIARIO_MAXIMO_OMS_G
+    if reporte["estado"] == "PODRIDA":
+        return (f"⛔ <b>Tu {_e(reporte['fruta'].lower())} está PODRIDA: no apta para el consumo.</b>\n\n"
+                "No tiene sentido calcular su aporte nutricional: descártala.")
     return "\n".join([
         f"🥗 <b>Nutrición de tu {_e(reporte['fruta'].lower())}</b> ({reporte['peso']:.1f} g)",
         "",
@@ -414,8 +426,8 @@ def _programar_recordatorio_de_fruta(reporte):
                   f"Vuelve a ponerla en la báscula para seguir su maduración.",
         "MADURA": f"{icono} ¡No la olvides! Tu <b>{_e(fruta.lower())}</b> estaba MADURA: "
                   f"está en su mejor punto, cómela hoy.",
-        "SOBREMADURA": f"{icono} Tu <b>{_e(fruta.lower())}</b> estaba SOBREMADURA. "
-                       f"Revisa si hay moho u olor fuerte y descártala si es necesario.",
+        "PODRIDA": f"{icono} ¿Ya descartaste tu <b>{_e(fruta.lower())}</b> PODRIDA? "
+                   f"No es apta para el consumo. Revisa también las frutas que estaban junto a ella.",
     }
     for chat_id in _leer_lista_chats():
         crear_recordatorio(chat_id, textos[estado], demora, automatico=True)
@@ -439,7 +451,7 @@ def _interpretar_duracion(texto):
 # ---------------------------------------------------------------------------
 
 def _debe_notificar(nivel):
-    """nivel: 'normal' (todo) o 'critico' (SOBREMADURA / alertas)."""
+    """nivel: 'normal' (todo) o 'critico' (PODRIDA / alertas)."""
     modo = _estado_bot["modo_notificacion"]
     if modo == "silencio" or not configurado():
         return False
@@ -462,7 +474,7 @@ def _hilo_notificaciones():
 
 def notificar_reporte(reporte, imagen_png=None):
     """Reporte automático de una fruta (con foto si hay). True si se encoló."""
-    nivel = "critico" if reporte["estado"] == "SOBREMADURA" else "normal"
+    nivel = "critico" if reporte["estado"] == "PODRIDA" else "normal"
     if not _debe_notificar(nivel):
         return False
     ahora = time.time()
@@ -535,7 +547,7 @@ def _texto_ayuda():
         "<b>Comandos</b>",
         *[f"/{nombre} — {descripcion}" for nombre, descripcion in LISTA_COMANDOS],
         "",
-        "<b>Te aviso automáticamente</b> cuando se analiza una fruta, si pasa a SOBREMADURA "
+        "<b>Te aviso automáticamente</b> cuando se analiza una fruta, si pasa a PODRIDA "
         "y cuando el ESP32 de Wokwi se conecta o desconecta. Cámbialo en 🔔 Alertas.",
         "",
         "Ejemplos: <code>/recordar 10 revisar el banano</code> · <code>/recordar 2h comprar naranjas</code>",

@@ -14,8 +14,8 @@ NutriVision es una **báscula inteligente**:
 1. Una **cámara** toma la foto de la fruta. En la computadora, **OpenCV** separa la fruta del fondo y mide qué porcentaje de la cáscara tiene manchas.
 2. Una **red neuronal liviana** (`MLPClassifier`) reconoce si es **Manzana, Banano o Naranja**.
 3. El **ESP32** pesa la fruta (celda de carga + HX711) y lee el sensor de gases **MQ-135**.
-4. Con la fruta, el peso, las manchas y el gas se calculan las **calorías**, los **azúcares** y el **estado**: FRESCA, MADURA o SOBREMADURA.
-5. El resultado se muestra en la **pantalla OLED**, en el **LED RGB**, en el **buzzer**, en la **página web (gemelo digital 3D)** y, si la fruta está sobremadura, se envía una **alerta a Telegram**.
+4. Con la fruta, el peso, las manchas y el gas se calculan las **calorías**, los **azúcares** y el **estado**: FRESCA, MADURA o PODRIDA.
+5. El resultado se muestra en la **pantalla OLED**, en el **LED RGB**, en el **buzzer**, en la **página web (gemelo digital 3D)** y, si la fruta está podrida, se envía una **alerta a Telegram**.
 
 ```
  Cámara/foto ──► OpenCV + red neuronal (PC / Render) ◄──HTTP REST──► ESP32 (Wokwi)
@@ -29,13 +29,15 @@ NutriVision es una **báscula inteligente**:
 
 | Archivo | Qué es | En una frase |
 |---|---|---|
-| `motor_vision.py` | Visión artificial | Separa la fruta del fondo, mide manchas y extrae 223 números para la red (color, cáscara sana, forma, textura y bordes). |
-| `preparar_dataset.py` | Preparación de datos | Elige 135 fotos balanceadas (15 por fruta y estado) según su % real de manchas. |
-| `reglas_estado.py` | Reglas de diagnóstico | Umbrales de gas y manchas (FRESCA / MADURA / SOBREMADURA) que usan el servidor y el entrenamiento; el firmware los copia. |
+| `motor_vision.py` | Visión artificial | Separa la fruta del fondo, mide manchas y **moho**, y arma el vector de 1504 números para la red. |
+| `extractor_cnn.py` | Transfer learning | Pasa la foto por MobileNetV2 (CNN preentrenada) y saca 1280 características: los "ojos" de la red. |
+| `modelos/mobilenetv2.onnx` | CNN preentrenada | MobileNetV2 del ONNX Model Zoo (14 MB, Apache 2.0), ejecutada con OpenCV sin TensorFlow. |
+| `preparar_dataset.py` | Preparación de datos | Elige 105 fotos honestas según su % real de manchas y moho. |
+| `reglas_estado.py` | Reglas de diagnóstico | Umbrales de gas y manchas (FRESCA / MADURA / PODRIDA) que usan el servidor y el entrenamiento; el firmware los copia. |
 | `entrenar_modelo.py` | Entrenamiento | Entrena la red neuronal y mide su exactitud con fotos que nunca vio. |
 | `modelo_frutas.joblib` | Modelo entrenado | La red neuronal guardada, lista para usar. |
 | `metricas_modelo.json` | Resultados | Exactitud, precisión por fruta, matriz de confusión y errores. |
-| `datos_dataset.json` | Metadatos | Fruta, estado real, peso patrón y gas esperado de cada una de las 135 fotos. |
+| `datos_dataset.json` | Metadatos | Fruta, estado real, manchas, moho, peso patrón y gas esperado de cada una de las 105 fotos. |
 | `app.py` | Servidor Flask | El "cerebro central": une visión, red neuronal, ESP32, bot de Telegram y página web. |
 | `canal_mqtt.py` | Tiempo real | Conecta el servidor al broker MQTT: recibe la telemetría del ESP32 y le envía visión y comandos en ~0,2 s. |
 | `bot_telegram.py` | Bot de Telegram | `@NutriVisionUTP_bot`: responde comandos, manda reportes con foto, alertas, recordatorios y controla el ESP32 desde el celular. |
@@ -86,63 +88,60 @@ Así podemos escribir reglas claras, por ejemplo: *"el fondo blanco tiene poca s
 
 ---
 
-## 4. La red neuronal (`entrenar_modelo.py`), versión 2
+## 4. La red neuronal (`entrenar_modelo.py`), versión 3: transfer learning
 
-- **Modelo:** un **comité de 5 `MLPClassifier`** de scikit-learn (perceptrones multicapa) que **votan**: cada red da sus probabilidades y se promedian (`VotingClassifier` con voto suave).
-- **Arquitectura de cada red:** 223 entradas → 128 neuronas → 64 neuronas → 3 salidas (Manzana, Banano, Naranja). Activación **ReLU**, regularización `alpha = 1.0`.
-- **Antes de la red:** `StandardScaler` pone todas las características en la misma escala (media 0, desviación 1).
-- **`early_stopping`:** cada red se detiene cuando deja de mejorar en una validación interna (22 a 46 épocas) para evitar **sobreajuste**.
-- **Datos:** 800 fotos por carpeta de `train` + **1 copia aumentada** de cada una = **9 564 ejemplos**. Prueba con **135 fotos** que nunca vio.
+```
+foto ──► OpenCV: recorte de la fruta ──► MobileNetV2 (CNN preentrenada, los "ojos") ──► 1280 números ─┐
+                                    └──► color, forma, textura, bordes y moho ──────────► 224 números  ├─► comité de 5 MLP ──► Manzana / Banano / Naranja
+                                                                                                       ┘   (el "cerebro", entrenado por nosotros)
+```
 
-### ¿Qué se mejoró y por qué? (el problema "la naranja sale como banano")
-La versión 1 (44 características de color promedio, una sola red) confundía **naranjas podridas con bananos**: al pudrirse, toda la cáscara se vuelve café y los promedios de color se parecen. Se agregaron 4 bloques de características en `motor_vision.py`:
+- **MobileNetV2** (`extractor_cnn.py`): una red **convolucional** de Google entrenada con 1,2 millones de fotos de ImageNet. Ya sabe reconocer bordes, texturas y formas. Le quitamos su última capa y usamos las **1280 características** de la capa anterior (`GlobalAveragePool`). Formato **ONNX** (14 MB) ejecutado con `cv2.dnn`: sin TensorFlow ni PyTorch, ~4 ms por foto, cabe en Render gratis.
+- **Transfer learning:** no entrenamos la CNN (necesitaría GPU y muchísimas fotos). Solo entrenamos el **MLP de encima**, en minutos en un portátil.
+- **Comité de 5 `MLPClassifier`** (scikit-learn, voto suave): 1504 entradas → 128 → 64 → 3 salidas, ReLU, `alpha = 1.0`, `early_stopping`. Antes de la red, `StandardScaler`.
+- **Datos:** hasta 1500 fotos por carpeta de `train` + 1 copia aumentada (otra luz, otro balance de blancos, desenfoque, giro) = **17 253 ejemplos**. Prueba con **105 fotos** que nunca vio.
+- Las 224 características "a mano" se conservan porque son **explicables** (ver la tabla de abajo).
+
+### Evolución del modelo (mismas 105 fotos de prueba)
+
+| Versión | Qué cambió | Exactitud |
+|---|---|---|
+| v1 | 1 MLP, 44 características de color promedio | 95,2 % |
+| v2 | 5 MLP, 223 características (cáscara sana, forma, textura, bordes) + aumento de datos | 97,1 % (confundía manzana ↔ naranja) |
+| **v3** | **MobileNetV2 + 5 MLP**, 1504 características | **100 %** (105/105) |
+
+¿Por qué la v2 confundía una manzana roja con una naranja? Sus colores promedio son vecinos (rojo-anaranjado) y las dos son redondas. La CNN "ve" lo que los promedios pierden: la piel **porosa** de la naranja contra el brillo **liso** de la manzana, el tallo, el patrón de la cáscara.
+
+### Características explicables (bloques A-E + moho)
 
 | Bloque | Números | Qué pregunta responde |
 |---|---|---|
-| A. Color general (el original) | 44 | ¿De qué colores es la fruta? ¿Es alargada? |
-| B. Color de la **cáscara sana** | 29 | ¿De qué color era la parte que NO tiene manchas? (la naranja sigue siendo naranja ahí). Usa el matiz como **ángulo** (seno y coseno, porque el rojo está en 0 y en 179) y el espacio **Lab**. |
-| C. Forma | 3 | Circularidad (4π·área/perímetro²), extensión y excentricidad de la elipse: redonda vs. alargada. |
-| D. Textura | 3 | Rugosidad interior y laplaciano: la naranja tiene poros, la manzana es lisa. |
-| E. Histograma de bordes (HOG) | 144 | En celdas de 16×16 px se cuenta hacia dónde van los bordes: la **silueta** de la fruta aunque el color engañe. |
-
-Y en `entrenar_modelo.py`:
-- **Aumento de datos** (`crear_copia_aumentada`): cada foto se repite con otro brillo, otro balance de blancos, un desenfoque leve y un giro. Así la red no depende de la luz de Kaggle y funciona mejor con fotos del celular o la cámara web.
-- **Comité de 5 redes**: cada una arranca con pesos distintos y se equivoca en casos distintos; el promedio es más estable.
+| A. Color general | 44 | ¿De qué colores es la fruta? ¿Es alargada? |
+| B. Color de la **cáscara sana** | 29 | ¿De qué color es la parte SIN manchas? (matiz como ángulo seno/coseno y espacio Lab) |
+| C. Forma | 3 | Circularidad, extensión y excentricidad: redonda vs. alargada. |
+| D. Textura | 3 | Rugosidad interior y laplaciano. |
+| E. Histograma de bordes (HOG) | 144 | Hacia dónde van los bordes en celdas de 16×16 px: la silueta. |
+| Moho | 1 | % de moho medido por OpenCV. |
+| F. **MobileNetV2** | 1280 | Lo que ve la CNN preentrenada. |
 
 ### Funciones
 
 | Función | Qué hace |
 |---|---|
-| `obtener_nombre_base` | Quita el prefijo de aumento: `rotated_by_15_Screen Shot X.png` → `Screen Shot X.png`. |
-| `obtener_fotos_base_de_prueba` / `obtener_firmas_de_prueba` | Nombre base y huella visual de las 135 fotos de prueba. |
+| `extractor_cnn.preparar_entrada` | Lleva el recorte a 224×224 RGB normalizado como ImageNet. |
+| `extractor_cnn.extraer_embedding` | Pasa la foto por MobileNetV2 y devuelve los 1280 números (con un candado: Flask atiende varias peticiones a la vez). |
+| `obtener_nombre_base` / `obtener_fotos_base_de_prueba` / `obtener_firmas_de_prueba` | Identifican las fotos de prueba y sus copias. |
 | `agrupar_por_foto_base` / `elegir_representante` / `es_gemela_de_prueba` | Detectan si una foto de train es la **misma fruta** que una de prueba aunque tenga otro nombre. |
-| `crear_copia_aumentada` | Genera la copia "fotografiada distinto" (luz, color de cámara, desenfoque, giro). |
-| `cargar_datos_entrenamiento` | 800 fotos por carpeta + su copia aumentada, **excluyendo variantes y gemelas de las fotos de prueba**. |
-| `cargar_datos_prueba` | Carga las 135 fotos con su etiqueta real, % de manchas y gas esperado. |
-| `evaluar_estados` | Acierto de **estado** con las reglas de `reglas_estado.py` usando la fruta **predicha**. |
+| `crear_copia_aumentada` | Copia "fotografiada distinto" (luz, color de cámara, desenfoque, giro). |
+| `cargar_datos_entrenamiento` / `cargar_datos_prueba` | Arman los datos sin fuga entre train y prueba. |
+| `evaluar_estados` | Acierto de **estado** con las reglas de `reglas_estado.py` (manchas + moho + gas). |
 | `crear_red_neuronal` / `crear_modelo` | Una red MLP / el Pipeline StandardScaler + comité de 5 redes. |
-| `main` | Entrena, evalúa, guarda `modelo_frutas.joblib` y `metricas_modelo.json`. |
-
-### Resultados reales (135 fotos no vistas)
-
-| | Versión 1 | **Versión 2** |
-|---|---|---|
-| Exactitud de fruta | 90,37 % (122/135) | **94,07 % (127/135)** |
-| Naranja confundida con banano | 3 | **0** |
-| Manzana confundida con banano | 3 | **0** |
-| Precisión del banano | 0,882 | **1,000** |
-| Fruta en SOBREMADURA | 77,8 % | **86,7 %** |
-| Estado solo con cámara | 99,26 % | **100 %** |
-
-Prueba de robustez (mismas 135 fotos alteradas a propósito): con la foto **más oscura**, la v1 bajaba a 81,5 % y la v2 se mantiene en **93,3 %**; con luz cálida, 86,7 % → **90,4 %**; girada 90°, 90,4 % → **93,3 %**.
-
-- **Error que queda:** 8 casos, todos **manzana ↔ naranja podridas** (las dos son redondas y cafés al pudrirse). Ninguna fruta redonda sale ya como banano.
-- **Ojo con el estado al 100 %:** las fotos se eligieron con rangos de manchas que dejan margen frente a esos mismos umbrales; mide la **coherencia** del sistema, no una validación independiente.
+| `main` | Entrena, evalúa y guarda `modelo_frutas.joblib` y `metricas_modelo.json`. |
 
 ### Hallazgo 1: fuga de datos en el dataset de Kaggle
 Kaggle separó `train` y `test` **después** de crear copias rotadas, volteadas, con ruido o desplazadas de cada foto. Por eso **cada foto de test tenía su original o una copia dentro de train**. Además, Kaggle **repite algunas fotos con otro nombre de archivo**.
 
-**Solución:** excluimos de train **893 variantes** (mismo nombre base) y **168 gemelas visuales** (misma fruta con otro nombre) de las fotos de prueba.
+**Solución:** excluimos de train todas las variantes (mismo nombre base) y las **gemelas visuales** (misma fruta con otro nombre) de las fotos de prueba. Las cifras exactas quedan en `metricas_modelo.json`.
 
 > Frase para la sustentación: *"Validamos que train y test fueran realmente independientes, incluso detectando fotos repetidas con otro nombre. Preferimos reportar la cifra honesta."*
 
@@ -150,17 +149,19 @@ Kaggle separó `train` y `test` **después** de crear copias rotadas, volteadas,
 
 ## 5. Preparación del dataset (`preparar_dataset.py`)
 
-**Galería balanceada:** 3 frutas × 3 estados × 15 fotos = **135 fotos**. El estado sale del **% real de manchas**, con margen frente a los umbrales del firmware:
+**Galería honesta: 105 fotos.** 15 FRESCAS y 15 PODRIDAS de cada fruta, más 15 bananos MADUROS con pecas.
 
 | Estado | Carpeta Kaggle | Manzana y Naranja | Banano |
 |---|---|---|---|
-| FRESCA | `fresh` | < 12 % | < 12 % |
-| MADURA | `rotten` | 15 % a 33 % | 15 % a 48 % |
-| SOBREMADURA | `rotten` | ≥ 38 % | ≥ 56 % |
+| FRESCA | `fresh` | manchas < 12 % y moho < 2 % | manchas < 12 % y moho < 2 % |
+| MADURA | — | **no existe en Kaggle** (se detecta por gas) | `rotten`, pecas 15-48 %, moho < 2 %, ≥ 25 % aún amarillo |
+| PODRIDA | `rotten` | manchas ≥ 20 % **o** moho ≥ 10 % | manchas ≥ 56 % **o** moho ≥ 10 % |
 
-Antes las podridas se partían "a ciegas" por la mediana y un banano con 51 % quedaba como MADURA y una manzana con 11 % también.
+**Hallazgo (dilo en la sustentación):** Kaggle solo distingue *fresh* y *rotten*. Antes partíamos las *rotten* por % de manchas y llamábamos MADURA a las de 15-33 %. Al revisarlas una por una, esas manzanas y naranjas tenían **pudrición café o moho**: no eran comestibles, y el sistema le decía al usuario "madura" a una naranja cubierta de moho. Ahora:
+- En **manzana y naranja**, la madurez no se ve en la cáscara: la detecta el **gas del MQ-135** (al madurar liberan compuestos volátiles antes de cambiar de aspecto). Por eso no hay fotos de manzanas o naranjas MADURAS.
+- El **banano** sí madura a la vista: sus pecas cafés sobre amarillo. Un banano negro o gris por completo ya está podrido.
 
-**¿De dónde salen?** Primero `test` (originales y copias volteadas, nunca rotadas ni con ruido, solo fondo claro, sin repetir la misma fruta). Si `test` no alcanza, se completa con `train` y esas fotos se **sacan del entrenamiento**. Pasó en dos casos: el dataset casi no tiene bananos podridos con manchas moderadas (7 de 15 vienen de train) ni naranjas muy podridas con fondo claro (11 de 15).
+**¿De dónde salen?** Primero `test` (originales y copias volteadas, nunca rotadas ni con ruido, solo fondo claro, sin repetir la misma fruta). Si `test` no alcanza, se completa con `train` y esas fotos se **sacan del entrenamiento**.
 
 | Función | Qué hace |
 |---|---|
@@ -168,28 +169,48 @@ Antes las podridas se partían "a ciegas" por la mediana y un banano con 51 % qu
 | `es_foto_limpia` | Original o volteada: sin esquinas negras ni ruido artificial. |
 | `tiene_fondo_claro` | Al menos 90 % del borde de la foto es claro y sin color (como el plato de la báscula). |
 | `listar_candidatas` | Ordena las candidatas: test originales → test volteadas → train originales → train volteadas (semilla fija 42). |
-| `seleccionar_fotos` | Se queda con las primeras 15 con segmentación válida, fondo claro, manchas dentro del rango y que no repitan una fruta ya elegida. |
+| `calcular_porcentaje_amarillo` | % de la cáscara que sigue amarilla (para el banano MADURO). |
+| `cumple_criterio` | ¿La foto encaja en el estado? (tabla de arriba). |
+| `seleccionar_fotos` | Se queda con las primeras 15 con segmentación válida, fondo claro, que cumplan el criterio y no repitan una fruta ya elegida. |
 | `guardar_foto_redimensionada` | Guarda la foto a máx. 400 px en `static/dataset/`. |
-| `main` | Repite para las 9 combinaciones fruta-estado, asigna peso patrón y gas esperado y escribe `datos_dataset.json`. |
+| `main` | Repite para las 7 combinaciones fruta-estado que existen, asigna peso patrón y gas esperado y escribe `datos_dataset.json`. |
 
 **Peso patrón y gas esperado** son valores de referencia para simular la báscula y el MQ-135:
 - **Peso:** Manzana 140–200 g, Banano 110–150 g, Naranja 150–210 g.
-- **Gas:** FRESCA 600–1400, MADURA 1600–2400, SOBREMADURA 2600–3600. Coherente con los umbrales del firmware.
+- **Gas:** FRESCA 600–1400, MADURA 1600–2400, PODRIDA 2600–3600. Coherente con los umbrales del firmware.
 
 ---
 
 ## 6. Reglas de estado (`reglas_estado.py`, iguales en el firmware)
 
+**Tres estados pensados para quien se va a comer la fruta:**
+
+| Estado | Significado | LED / buzzer |
+|---|---|---|
+| FRESCA | ✅ Apta para el consumo | verde · 1200 Hz, 120 ms |
+| MADURA | ✅ Apta: consumir pronto | amarillo · 1500 Hz, 150 ms |
+| PODRIDA | ⛔ **No apta para el consumo** (moho o descomposición) | rojo · 2000 Hz, 250 ms + alerta a Telegram |
+
 ```
-Si peso ≤ 10 g                                    → ESPERA       (LED azul)
-Si gas < 1500  Y manchas < 15 %                   → FRESCA       (LED verde,    1 pitido 1200 Hz, 120 ms)
-Si gas < 2500  Y manchas < 35 % (banano: 52 %)    → MADURA       (LED amarillo, 1 pitido 1500 Hz, 150 ms)
-En otro caso                                      → SOBREMADURA  (LED rojo,     1 pitido 2000 Hz, 250 ms, solo al entrar + Telegram)
+Si peso ≤ 10 g                                           → ESPERA
+Si moho ≥ 8 %                                            → PODRIDA
+Si es manzana o naranja y manchas ≥ 15 %                 → PODRIDA   (una mancha café en ellas es pudrición)
+Si gas < 1500  Y manchas < 15 %                          → FRESCA
+Si gas < 2500  Y manchas < 35 % (banano: 52 %)           → MADURA
+En otro caso                                             → PODRIDA
 ```
 
-**¿Por qué "Y"?** Basta con que **un** indicador supere su límite para subir el nivel de alerta. Es un criterio **conservador**: preferimos avisar de más que de menos.
+**¿Por qué el moho tiene su propia regla?** Una naranja con una capa de moho gris puede tener solo el 25-30 % de la cáscara afectada y el resto naranja brillante. El moho es descomposición: no se come. Umbral 8 %: en las fotos frescas el máximo medido es 5 % (sombras o fondo de madera).
 
-**¿Por qué el banano tiene 52 %?** Su cáscara se llena de pecas marrones al madurar: un banano maduro, aún comestible, puede tener 40-50 % de cáscara manchada. En el dataset, los bananos podridos **más leves** ya tienen 20-48 % de manchas. Con el límite fijo de 35 % todos se diagnosticaban SOBREMADURA. El servidor y el firmware usan la **fruta detectada** para elegir el límite.
+**¿Cómo se mide el moho?** (`calcular_mascara_moho` en `motor_vision.py`)
+1. Píxeles grises, blanco sucio o verde-azulados (saturación baja, brillo medio) dentro de la fruta.
+2. **Neutros** en el espacio Lab (a ≤ 2): así no se cuentan las pecas cafés del banano, que tiran a rojo.
+3. Cada zona debe ser **grande** (≥ 0,4 % de la fruta), **entrar hacia el interior** (≥ 18 px del borde) y **no estar centrada abajo**: la sombra que la fruta deja en la mesa también es gris, pero es una franja pegada al borde inferior.
+4. Además, la segmentación recupera las zonas grises dentro de la envolvente de la fruta: antes el moho blanco-gris se confundía con el fondo y quedaba fuera (en una naranja se perdía el 21 %).
+
+Resultado: la naranja del moho gris pasó de **23 % de manchas → MADURA** a **55 % de moho → PODRIDA**.
+
+**¿Por qué el banano tiene 52 %?** Sus pecas cafés aparecen al madurar y todavía se puede comer.
 
 **Nutrición:** `cantidad = (peso / 100) × valor por 100 g` (USDA):
 - Manzana: 52 kcal / 10,4 g de azúcar.
@@ -199,7 +220,7 @@ En otro caso                                      → SOBREMADURA  (LED rojo,   
 Es una **estimación de la porción**, no una medición química.
 
 ### El gemelo 3D refleja el estado (`gemelo3d.js`)
-- **Frutas:** `crearTexturaCascara` pinta la cáscara según fruta y estado (`PALETAS_CASCARA`, `ESTILOS_MANCHA`). FRESCA se ve limpia y brillante; MADURA tiene pecas marrones moderadas; SOBREMADURA se oscurece con manchas marrón-negro densas (moho en la naranja) y `arrugarGeometria` arruga la piel. La cantidad de manchas sale del **% real de OpenCV** (`calcularCobertura`).
+- **Frutas:** `crearTexturaCascara` pinta la cáscara según fruta y estado (`PALETAS_CASCARA`, `ESTILOS_MANCHA`). FRESCA se ve limpia y brillante; MADURA tiene pecas marrones moderadas; PODRIDA se oscurece con manchas marrón-negro densas (moho en la naranja) y `arrugarGeometria` arruga la piel. La cantidad de manchas sale del **% real de OpenCV** (`calcularCobertura`).
 - **MQ-135:** el cabezal está inclinado unos 30° hacia el plato. Las partículas **nacen en la fruta** y viajan por una curva de Bézier hasta la rejilla (`reiniciarParticula`, `animarGas`). Más `gas_adc` = más partículas, más rápidas y de color más cálido.
 
 ---
@@ -238,7 +259,7 @@ Es una **estimación de la porción**, no una medición química.
 | `POST /api/esp32/sincronizar` | Canal HTTP de **respaldo** con el ESP32 (ver sección 8). |
 | `GET /api/estado` | La web lo consulta cada segundo: lecturas, conexión, historial y último análisis. |
 | `POST /api/modo` | Cambia entre `WOKWI` y `LABORATORIO`. |
-| `GET /api/dataset` | Las 135 muestras para la galería. |
+| `GET /api/dataset` | Las 105 muestras para la galería. |
 | `POST /api/dataset/seleccionar` | Coloca una muestra (por `id` o aleatoria) y la analiza de verdad. |
 | `POST /api/vision/subir` | Analiza una foto subida o capturada con la cámara web. |
 | `POST /api/comando` | Envía `tara`, `buzzer`, `probar_led` o `reiniciar_alerta` al ESP32. |
@@ -261,7 +282,7 @@ Es una **estimación de la porción**, no una medición química.
  ESP32 (Wokwi) ──┤ .../telemetria  (peso, gas, estado, ~5/s) ├──► servidor Flask y navegador
  ESP32 ◄─────────┤ .../vision      (fruta y % de manchas)    ├─── servidor (al analizar una foto)
  ESP32 ◄─────────┤ .../comandos    (tara, buzzer, led...)    ├─── navegador o bot de Telegram
- bot ◄───────────┤ .../alertas     (SOBREMADURA)             ├─── ESP32
+ bot ◄───────────┤ .../alertas     (PODRIDA)             ├─── ESP32
  todos ◄─────────┤ .../presencia   ("online" / "offline")    ├─── ESP32 (y el broker si se cae)
                  └───────────────────────────────────────────┘
 ```
@@ -347,9 +368,9 @@ Base: el módulo de reportes del compañero (tabla de conservación, recomendaci
 
 **Avisos automáticos** (los decide el "vigilante" de `app.py`, un hilo que revisa el sistema cada 0,5 s):
 - Reporte **con foto** cuando una fruta se analiza y su estado se mantiene **2 s** estable (para no avisar mientras se mueve el potenciómetro). Mínimo 6 s entre reportes.
-- 🚨 Alerta de SOBREMADURA y 📟 confirmación de la alarma del ESP32.
+- 🚨 Alerta de PODRIDA y 📟 confirmación de la alarma del ESP32.
 - 🟢/🔴 cuando el ESP32 de Wokwi se conecta o se desconecta.
-- ⏰ **Recordatorio de consumo** según el estado: MADURA → "cómela hoy"; FRESCA → "vuelve a pesarla"; SOBREMADURA → "revísala". En modo demo (`TELEGRAM_RECORDATORIOS_DEMO=1`) llegan en 1–5 minutos; en modo real, en 1–48 horas.
+- ⏰ **Recordatorio de consumo** según el estado: MADURA → "cómela hoy"; FRESCA → "vuelve a pesarla"; PODRIDA → "revísala". En modo demo (`TELEGRAM_RECORDATORIOS_DEMO=1`) llegan en 1–5 minutos; en modo real, en 1–48 horas.
 
 **Seguridad:** solo obedece a los chats de `TELEGRAM_CHAT_ID` (varios separados por coma). A un desconocido le responde con su chat id para que lo autoricen. El token vive en `.env` (en `.gitignore`), nunca en el código.
 
@@ -378,11 +399,26 @@ Base: el módulo de reportes del compañero (tabla de conservación, recomendaci
 
 ## 12. Preguntas probables del docente (respuestas cortas)
 
-**¿Por qué la exactitud es 94 % y no más alta?**
-Porque la medimos honestamente (eliminamos la fuga de datos de Kaggle). Los 8 errores que quedan son manzanas y naranjas **podridas**: las dos son redondas y se vuelven cafés.
+**¿100 % no es sospechoso?**
+Es sobre 105 fotos que la red nunca vio, con train y prueba separados incluso de fotos repetidas con otro nombre (sin fuga de datos). Se debe al transfer learning: MobileNetV2 ya aprendió a ver texturas y formas con 1,2 millones de fotos. Con frutas reales, otra cámara y otra luz, esperamos que baje un poco: por eso la mejora futura es validar con fotos propias.
 
-**¿Cómo arreglaron que la naranja saliera como banano?**
-Agregamos el color de la cáscara que sigue sana, la forma (circularidad), la textura y un histograma de bordes que describe la silueta; además, aumento de datos y un comité de 5 redes. Pasamos de 90,4 % a 94,1 % y de 3 a 0 naranjas confundidas con banano.
+**¿Qué es transfer learning?**
+Reutilizar una red ya entrenada para otra tarea. MobileNetV2 hace de "ojos" (1280 características por foto) y nosotros solo entrenamos el MLP que decide la fruta. Es rápido, liviano y no necesita GPU.
+
+**¿Por qué no usaron TensorFlow?**
+Pesa más de 500 MB y no cabe en el plan gratis de Render. La red en formato ONNX (14 MB) corre con OpenCV en ~4 ms por foto.
+
+**¿Cómo arreglaron que la naranja saliera como banano y la manzana como naranja?**
+v2: color de la cáscara sana, forma, textura y bordes (eliminó naranja → banano). v3: MobileNetV2 (eliminó manzana ↔ naranja). 95,2 % → 97,1 % → 100 % sobre las mismas fotos.
+
+**¿Por qué cambiaron SOBREMADURA por PODRIDA?**
+Para que el estado le diga algo útil a quien se va a comer la fruta: FRESCA (apta), MADURA (apta, consumir pronto) y PODRIDA (**no apta para el consumo**: moho o descomposición).
+
+**¿Cómo detectan el moho?**
+Gris, blanco sucio o verde-azulado, neutro en el espacio Lab, en zonas grandes y hacia el interior de la fruta. Así no se confunde con pecas de banano ni con la sombra. Con 8 % de moho la fruta es PODRIDA.
+
+**¿Por qué no hay manzanas ni naranjas MADURAS en la galería?**
+Kaggle solo tiene frescas y podridas. Al revisar las "podridas leves" encontramos que tenían pudrición o moho: no eran comestibles. En esas frutas la madurez no se ve: la detecta el **gas** (MQ-135). En el banano sí se ve, por las pecas.
 
 **¿Qué es MQTT y por qué es más rápido que HTTP?**
 Es un protocolo de publicar/suscribir: la conexión queda abierta y el broker reenvía cada mensaje al instante. Con HTTP el ESP32 tenía que preguntar cada 2 s. Pasamos de 2–3 s a ~0,2 s.

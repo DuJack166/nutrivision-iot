@@ -27,10 +27,16 @@ const VIGENCIA_TELEMETRIA_MQTT_MS = 2000;
 const SONIDOS_BUZZER = {
   FRESCA:      { frecuenciaHz: 1200, duracionMs: 120 },
   MADURA:      { frecuenciaHz: 1500, duracionMs: 150 },
-  SOBREMADURA: { frecuenciaHz: 2000, duracionMs: 250 },
+  PODRIDA: { frecuenciaHz: 2000, duracionMs: 250 },
   PRUEBA:      { frecuenciaHz: 2000, duracionMs: 200 },
 };
 const DURACION_MAXIMA_SONIDO_S = 0.25;
+// Lo que significa cada estado para quien se va a comer la fruta.
+const APTITUD_POR_ESTADO = {
+  FRESCA: "Apta para el consumo",
+  MADURA: "Apta: consumir pronto",
+  PODRIDA: "No apta para el consumo",
+};
 const CLAVE_AUDIO_GUARDADA = "nutrivision_audio_activo";
 
 const estadoInterfaz = {
@@ -268,6 +274,9 @@ function pintarLecturas(lectura, diagnostico) {
   const etiquetaEstado = $("#lectura-estado");
   etiquetaEstado.textContent = diagnostico;
   etiquetaEstado.className = `etiqueta-estado ${claseEstado(diagnostico)}`;
+  const aptitud = $("#lectura-aptitud");
+  aptitud.textContent = APTITUD_POR_ESTADO[diagnostico] || "";
+  aptitud.className = `aptitud ${claseEstado(diagnostico)}`;
   actualizarGemelo({
     peso: lectura.peso_gramos,
     gas: lectura.gas_adc,
@@ -361,7 +370,8 @@ function pintarTelegram(telegram) {
   punto.classList.toggle("error", !telegram.configurado);
   $("#telegram-nombre").textContent = telegram.usuario_bot ? `@${telegram.usuario_bot}` : "Bot de Telegram";
   if (!telegram.configurado) {
-    $("#telegram-detalle").textContent = "Sin configurar: falta TELEGRAM_TOKEN / TELEGRAM_CHAT_ID en .env";
+    $("#telegram-detalle").textContent =
+      "Sin configurar: en Render → Environment agrega TELEGRAM_TOKEN y TELEGRAM_CHAT_ID";
     return;
   }
   const partes = [
@@ -429,7 +439,7 @@ function pintarAnalisis(analisis, esNuevo = true) {
   $(".tarjeta-comparacion figure figcaption").textContent = muestra ? `Foto real del dataset · #${muestra.id}` : "Foto subida por el usuario";
   $("#origen-analisis").textContent = muestra ? `Muestra ${muestra.id} · ${muestra.archivo_origen.slice(0, 34)}` : "Foto propia";
   // El aspecto de la fruta 3D sigue lo que VE la cámara (estado por manchas).
-  colocarFruta(analisis.fruta_predicha, analisis.porcentaje_manchas, analisis.estado_por_vision);
+  colocarFruta(analisis.fruta_predicha, analisis.porcentaje_manchas, analisis.estado_por_vision, analisis.porcentaje_moho);
 }
 
 /** Datos numéricos y veredictos (se refrescan en cada consulta). */
@@ -442,11 +452,15 @@ function pintarDatosAnalisis(analisis) {
   $("#dato-fruta-real").textContent = muestra ? muestra.fruta : "Sin etiqueta";
   $("#dato-estado-real").textContent = muestra ? `estado real ${muestra.estado_real}` : "foto sin referencia";
   $("#dato-manchas").textContent = `${analisis.porcentaje_manchas.toFixed(1)} %`;
-  $("#dato-estado-vision").textContent = `estado por visión: ${analisis.estado_por_vision}`;
+  $("#dato-estado-vision").textContent =
+    `moho ${(analisis.porcentaje_moho ?? 0).toFixed(1)} % · por visión: ${analisis.estado_por_vision}`;
 
   const datoEstado = $("#dato-estado");
   datoEstado.textContent = analisis.estado_diagnosticado;
   datoEstado.className = claseEstado(analisis.estado_diagnosticado);
+  $("#dato-aptitud").textContent = APTITUD_POR_ESTADO[analisis.estado_diagnosticado]
+    ? `${APTITUD_POR_ESTADO[analisis.estado_diagnosticado]} · manchas + moho + gas`
+    : "manchas + moho + gas (reglas del firmware)";
   $("#dato-calorias").textContent = `${analisis.nutricion.calorias_kcal.toFixed(1)} kcal`;
   $("#dato-azucares").textContent = `${analisis.nutricion.azucares_g.toFixed(1)} g`;
   const sinPeso = analisis.estado_diagnosticado === "ESPERA" || analisis.estado_diagnosticado === "TARA APLICADA";
@@ -649,12 +663,12 @@ function pintarMetricas(metricas) {
   const estado = metricas.estado;
   $("#kpis-modelo").innerHTML = [
     kpi("Exactitud de fruta", porcentaje(metricas.exactitud, 2), `${totalPrueba} fotos no vistas · ${errores} errores`),
-    kpi("Exactitud de estado", porcentaje(estado.exactitud_solo_vision, 2), "solo % de manchas (cámara)"),
-    kpi("Estado con gas", porcentaje(estado.exactitud_fusion_gas, 2), "manchas + gas simulado"),
-    kpi("Ejemplos de entrenamiento", metricas.datos.fotos_entrenamiento, "800 fotos por carpeta + 1 copia aumentada"),
+    kpi("Exactitud de estado", porcentaje(estado.exactitud_solo_vision, 2), "manchas + moho (solo cámara)"),
+    kpi("Estado con gas", porcentaje(estado.exactitud_fusion_gas, 2), "manchas + moho + gas simulado"),
+    kpi("Ejemplos de entrenamiento", metricas.datos.fotos_entrenamiento, "fotos de train + 1 copia aumentada"),
     kpi("Arquitectura MLP", `${metricas.arquitectura.entradas}·${metricas.arquitectura.capas_ocultas.join("·")}·${metricas.arquitectura.salidas}`,
       `${metricas.arquitectura.redes_en_comite ?? 1} redes en comité · ReLU · ~${metricas.arquitectura.epocas} épocas`),
-    kpi("Fruta en SOBREMADURA", porcentaje(metricas.exactitud_por_estado.SOBREMADURA), "el caso más difícil"),
+    kpi("Fruta en PODRIDA", porcentaje(metricas.exactitud_por_estado.PODRIDA), "el caso más difícil"),
   ].join("");
 
   const filas = Object.entries(metricas.por_fruta).map(([fruta, m]) => `
@@ -663,22 +677,26 @@ function pintarMetricas(metricas) {
   $("#tabla-por-fruta").innerHTML = `<thead><tr><th>Fruta</th><th>Precisión</th><th>Recall</th><th>F1</th><th>Fotos</th></tr></thead><tbody>${filas}</tbody>`;
   $("#nota-modelo").textContent = `Entrenado el ${metricas.fecha_entrenamiento.replace("T", " ")}. Exactitud de fruta por estado: ` +
     `FRESCA ${porcentaje(metricas.exactitud_por_estado.FRESCA)} · MADURA ${porcentaje(metricas.exactitud_por_estado.MADURA)} · ` +
-    `SOBREMADURA ${porcentaje(metricas.exactitud_por_estado.SOBREMADURA)}.`;
+    `PODRIDA ${porcentaje(metricas.exactitud_por_estado.PODRIDA)}.`;
 
   pintarMatriz($("#matriz-confusion"), metricas.matriz_confusion.etiquetas, metricas.matriz_confusion.valores, "52,211,153");
   pintarMatriz($("#matriz-estado-vision"), estado.matriz_solo_vision.etiquetas, estado.matriz_solo_vision.valores, "52,211,153");
 
   const excluidas = (metricas.datos.fotos_train_excluidas_por_fuga ?? 0) + (metricas.datos.fotos_train_excluidas_por_gemela_visual ?? 0);
+  const comparacion = metricas.comparacion_versiones || [];
+  const textoComparacion = comparacion.length
+    ? comparacion.map((v) => `${v.version}: <strong>${porcentaje(v.exactitud, 1)}</strong> (${v.descripcion})`).join(" · ")
+    : "";
   $("#lista-conclusiones").innerHTML = [
-    `El comité de ${metricas.arquitectura.redes_en_comite ?? 1} redes neuronales livianas (MLP de ${metricas.arquitectura.capas_ocultas.join(" y ")} neuronas) reconoce la fruta con <strong>${porcentaje(metricas.exactitud, 2)}</strong> de exactitud en ${totalPrueba} fotos que nunca vio (15 por fruta y estado), usando ${metricas.arquitectura.entradas} características de color, forma, textura y bordes.`,
-    "Mejora del entrenamiento (v2): la versión anterior (44 características, 1 red) lograba 90,4 % y confundía naranjas podridas con bananos. Se agregaron el color de la cáscara SANA, la forma (circularidad, excentricidad), la textura y un histograma de bordes (HOG), más aumento de datos con otra luz y balance de blancos. Resultado: <strong>cero</strong> naranjas o manzanas confundidas con banano.",
-    `Los errores de fruta se concentran en las SOBREMADURAS (${porcentaje(metricas.exactitud_por_estado.SOBREMADURA)} frente a ${porcentaje(metricas.exactitud_por_estado.FRESCA)} en frescas): la pudrición vuelve marrón y opaca cualquier cáscara, y una naranja podrida se parece a una manzana podrida en color y forma (ambas son redondas).`,
+    `Transfer learning: MobileNetV2, una CNN preentrenada con 1,2 millones de fotos de ImageNet, hace de "ojos" (1280 características por foto) y nuestro comité de ${metricas.arquitectura.redes_en_comite ?? 1} redes MLP decide la fruta. Exactitud: <strong>${porcentaje(metricas.exactitud, 2)}</strong> en ${totalPrueba} fotos que nunca vio.`,
+    textoComparacion ? `Evolución del modelo sobre las mismas ${totalPrueba} fotos de prueba: ${textoComparacion}.` : "",
+    "Tres estados con significado para el consumidor: FRESCA (apta), MADURA (apta, consumir pronto) y PODRIDA (no apta: moho o descomposición).",
+    "OpenCV mide el moho aparte: gris, blanco sucio o verde-azulado, neutro en el espacio Lab, grande y hacia el interior (para no confundirlo con pecas de banano ni con la sombra de la fruta). Con 8 % de moho la fruta es PODRIDA aunque el resto se vea sano: antes una naranja con 59 % de moho salía MADURA.",
+    "Hallazgo sobre el dataset: Kaggle solo tiene frutas fresh y rotten. Las manzanas y naranjas rotten con pocas manchas también tienen pudrición o moho, así que no se usan como \"maduras\". En manzana y naranja la madurez la detecta el gas del MQ-135; en el banano, sus pecas.",
     `Hallazgo clave: Kaggle separó train y test <strong>después</strong> del aumento de datos y además repite fotos con otro nombre. Se excluyeron ${excluidas} fotos de train (variantes y gemelas visuales de las fotos de prueba) para que la evaluación sea honesta.`,
-    `El estado sale de reglas de umbral sobre el % de manchas, no de la red: acierta <strong>${porcentaje(estado.exactitud_solo_vision, 2)}</strong>. Ojo: las fotos de prueba se eligieron con rangos de manchas que dejan margen frente a esos mismos umbrales, así que esta cifra mide la coherencia del sistema, no una validación independiente. Los errores de estado vienen de frutas mal reconocidas (cambian el umbral que se aplica).`,
-    "El banano tiene su propio límite de manchas (52 % en vez de 35 %): su cáscara se llena de pecas al madurar y en el dataset los bananos podridos más leves ya tienen 20-48 % de manchas.",
-    "OpenCV ahora detecta la pudrición profunda (núcleo casi negro + halo oscuro en el interior de la fruta): una manzana con un hueco podrido pasó de ~5 % a ~21 % de manchas, sin inflar las frutas frescas.",
-    "El servidor y el firmware aplican exactamente las mismas reglas de estado (gas 1500/2500, manchas 15/35 %, banano 52 %), así el diagnóstico es coherente en la web, la OLED y el LED.",
-  ].map((texto) => `<li>${texto}</li>`).join("");
+    `El estado sale de reglas de umbral sobre manchas, moho y gas, no de la red: solo con la cámara acierta <strong>${porcentaje(estado.exactitud_solo_vision, 2)}</strong>. Las fotos de prueba se eligieron con margen frente a esos umbrales: la cifra mide la coherencia del sistema, no una validación independiente.`,
+    "El servidor y el firmware aplican exactamente las mismas reglas (moho 8 %, manchas 15 %, banano 52 %, gas 1500/2500), así el diagnóstico es coherente en la web, el bot, la OLED y el LED.",
+  ].filter(Boolean).map((texto) => `<li>${texto}</li>`).join("");
 }
 
 function pintarAnalisisError({ resumen, matriz_estados, pruebas }) {

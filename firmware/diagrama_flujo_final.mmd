@@ -26,7 +26,7 @@ flowchart TD
         M3 -- No --> H1
         M4 --> H1
         M2 --> R1{¿Llegó mensaje?}
-        R1 -- /vision con versión nueva --> R2[Aplicar fruta y % de manchas]
+        R1 -- /vision con versión nueva --> R2[Aplicar fruta, % de manchas y % de moho]
         R1 -- /comandos --> R3[Ejecutar: tara, buzzer, probar_led, reiniciar_alerta]
         R1 -- No --> H1
         R2 --> H1
@@ -38,11 +38,15 @@ flowchart TD
     end
 
     D1{¿Peso ≤ 10 g?} -- Sí --> ESPERA[Estado ESPERA<br/>LED azul, reinicia bandera alertaEnviada]
-    D1 -- No --> D2{¿Gas menor que 1500 y manchas menor que 15 %?}
-    D2 -- Sí --> FRESCA[Estado FRESCA<br/>LED verde, 1 pitido 1200 Hz / 120 ms]
+    D1 -- No --> DM{¿Moho ≥ 8 %?}
+    DM -- Sí --> SOBRE
+    DM -- No --> DF{¿Manzana o naranja<br/>con manchas ≥ 15 %?}
+    DF -- Sí --> SOBRE
+    DF -- No --> D2{¿Gas menor que 1500 y manchas menor que 15 %?}
+    D2 -- Sí --> FRESCA[Estado FRESCA · apta<br/>LED verde, 1 pitido 1200 Hz / 120 ms]
     D2 -- No --> D3{¿Gas menor que 2500 y manchas menor que<br/>35 % (banano: 52 %)?}
-    D3 -- Sí --> MADURA[Estado MADURA<br/>LED amarillo, 1 pitido 1500 Hz / 150 ms]
-    D3 -- No --> SOBRE[Estado SOBREMADURA<br/>LED rojo, 1 pitido 2000 Hz / 250 ms, solo al entrar]
+    D3 -- Sí --> MADURA[Estado MADURA · apta, consumir pronto<br/>LED amarillo, 1 pitido 1500 Hz / 150 ms]
+    D3 -- No --> SOBRE[Estado PODRIDA · NO APTA PARA EL CONSUMO<br/>LED rojo, 1 pitido 2000 Hz / 250 ms, solo al entrar]
 
     SOBRE --> D4{¿alertaEnviada?}
     D4 -- No --> ALERTA[Alerta: serial + publicar /alertas<br/>el bot del servidor la envía a Telegram<br/>alertaEnviada = true]

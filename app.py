@@ -44,7 +44,7 @@ import bot_telegram
 import canal_mqtt
 from motor_vision import analizar_imagen
 from reglas_estado import (
-    GAS_LIMITE_FRESCA, GAS_LIMITE_MADURA, PESO_MINIMO_FRUTA_G,
+    DESCRIPCION_ESTADO, GAS_LIMITE_FRESCA, GAS_LIMITE_MADURA, PESO_MINIMO_FRUTA_G,
     diagnosticar_estado, diagnosticar_estado_solo_vision,
 )
 
@@ -76,7 +76,7 @@ PUNTOS_HISTORIAL_RESPUESTA = 60    # puntos enviados al navegador
 BANDA_GAS_POR_ESTADO = {
     "FRESCA": (0, GAS_LIMITE_FRESCA - 1),
     "MADURA": (GAS_LIMITE_FRESCA, GAS_LIMITE_MADURA - 1),
-    "SOBREMADURA": (GAS_LIMITE_MADURA, 4095),
+    "PODRIDA": (GAS_LIMITE_MADURA, 4095),
 }
 
 # ADC de 12 bits del ESP32 (0 a 4095) con referencia de 3,3 V.
@@ -94,7 +94,7 @@ COMANDOS_PERMITIDOS = {
     "tara": "Tara remota (poner la báscula en cero)",
     "buzzer": "Probar el buzzer",
     "probar_led": "Probar el LED RGB",
-    "reiniciar_alerta": "Reiniciar la alerta de SOBREMADURA",
+    "reiniciar_alerta": "Reiniciar la alerta de PODRIDA",
 }
 
 # ---------------------------------------------------------------------------
@@ -215,7 +215,7 @@ def simular_lectura_laboratorio():
         peso = agregar_ruido(muestra["peso_patron_g"], 1.5)
         gas = agregar_ruido(muestra["gas_esperado_adc"], muestra["gas_esperado_adc"] * 0.03)
         # El ruido no debe cruzar un umbral: si una fruta MADURA con gas
-        # cercano a 2500 saltara a SOBREMADURA y volviera, el LED y el
+        # cercano a 2500 saltara a PODRIDA y volviera, el LED y el
         # buzzer parpadearían sin que la fruta haya cambiado.
         gas_minimo, gas_maximo = BANDA_GAS_POR_ESTADO.get(muestra.get("estado_real"), (0, ADC_MAXIMO))
         gas = min(max(gas, gas_minimo), gas_maximo)
@@ -248,8 +248,9 @@ def estado_actual_diagnosticado():
     if lectura["peso_gramos"] <= PESO_MINIMO_FRUTA_G:
         return "TARA APLICADA" if estado_sistema["tara_aplicada"] else "ESPERA"
     manchas = analisis["porcentaje_manchas"] if analisis else 0.0
+    moho = analisis["porcentaje_moho"] if analisis else 0.0
     fruta = analisis["fruta_predicha"] if analisis else None
-    return diagnosticar_estado(lectura["gas_adc"], manchas, fruta, lectura["peso_gramos"])
+    return diagnosticar_estado(lectura["gas_adc"], manchas, fruta, lectura["peso_gramos"], moho)
 
 
 def aplicar_lectura_en_vivo(analisis_copia):
@@ -262,6 +263,7 @@ def aplicar_lectura_en_vivo(analisis_copia):
     lectura = estado_sistema["lectura_actual"]
     estado = estado_actual_diagnosticado()
     analisis_copia["estado_diagnosticado"] = estado
+    analisis_copia["descripcion_estado"] = DESCRIPCION_ESTADO.get(estado, "")
     analisis_copia["lectura_usada"] = lectura
     analisis_copia["nutricion"] = estimar_nutricion(analisis_copia["fruta_predicha"], lectura["peso_gramos"])
     if estado in ("ESPERA", "TARA APLICADA"):
@@ -289,13 +291,15 @@ def analizar_muestra(origen_imagen, muestra=None):
 
     fruta_predicha, probabilidades = predecir_fruta(resultado_vision["caracteristicas"])
     manchas = resultado_vision["porcentaje_manchas"]
+    moho = resultado_vision["porcentaje_moho"]
 
     analisis = {
         "fruta_predicha": fruta_predicha,
         "confianza": probabilidades[fruta_predicha],
         "probabilidades": probabilidades,
         "porcentaje_manchas": manchas,
-        "estado_por_vision": diagnosticar_estado_solo_vision(manchas, fruta_predicha),
+        "porcentaje_moho": moho,
+        "estado_por_vision": diagnosticar_estado_solo_vision(manchas, fruta_predicha, moho),
         "imagen_anotada_base64": resultado_vision["imagen_anotada_base64"],
         "origen": "dataset" if muestra else "foto_usuario",
         "muestra": None,
@@ -310,8 +314,10 @@ def analizar_muestra(origen_imagen, muestra=None):
 def completar_diagnostico(analisis, lectura):
     """Agrega al análisis el estado fusionado, la nutrición y el veredicto de
     estado (solo si hay etiqueta real del dataset)."""
-    estado = diagnosticar_estado(lectura["gas_adc"], analisis["porcentaje_manchas"], analisis["fruta_predicha"])
+    estado = diagnosticar_estado(lectura["gas_adc"], analisis["porcentaje_manchas"], analisis["fruta_predicha"],
+                                 porcentaje_moho=analisis["porcentaje_moho"])
     analisis["estado_diagnosticado"] = estado
+    analisis["descripcion_estado"] = DESCRIPCION_ESTADO.get(estado, "")
     analisis["lectura_usada"] = lectura
     analisis["nutricion"] = estimar_nutricion(analisis["fruta_predicha"], lectura["peso_gramos"])
     muestra = analisis["muestra"]
@@ -336,6 +342,7 @@ def registrar_prueba(analisis, lectura, modo):
         "estado_real": muestra["estado_real"],
         "estado_diagnosticado": analisis["estado_diagnosticado"],
         "porcentaje_manchas": analisis["porcentaje_manchas"],
+        "porcentaje_moho": analisis["porcentaje_moho"],
         "peso_patron_g": muestra["peso_patron_g"],
         "peso_medido_g": lectura["peso_gramos"],
         "gas_adc": lectura["gas_adc"],
@@ -365,7 +372,8 @@ def guardar_nuevo_analisis(analisis):
     estado_sistema["version_analisis"] += 1
     analisis["version"] = estado_sistema["version_analisis"]
     estado_sistema["ultimo_analisis"] = analisis
-    canal_mqtt.publicar_vision(analisis["fruta_predicha"], analisis["porcentaje_manchas"], analisis["version"])
+    canal_mqtt.publicar_vision(analisis["fruta_predicha"], analisis["porcentaje_manchas"],
+                               analisis["porcentaje_moho"], analisis["version"])
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +431,7 @@ def al_cambiar_presencia_mqtt(en_linea):
 
 
 def al_recibir_alerta_mqtt(datos):
-    """Callback de canal_mqtt: el ESP32 activó su alarma local de SOBREMADURA."""
+    """Callback de canal_mqtt: el ESP32 activó su alarma local de PODRIDA."""
     bot_telegram.notificar_alerta_esp32(datos)
 
 
@@ -489,7 +497,7 @@ def sincronizar_esp32():
     """
     Canal HTTP de RESPALDO con el ESP32 (se usa si MQTT no está disponible).
     El ESP32 ENVÍA: peso_gramos, gas_adc, voltaje_adc, estado_esp32, alerta_enviada.
-    El servidor RESPONDE: fruta, porcentaje_manchas, estado_diagnosticado y los
+    El servidor RESPONDE: fruta, porcentaje_manchas, porcentaje_moho, estado_diagnosticado y los
     comandos remotos pendientes (se entregan UNA sola vez y se borran).
     """
     datos = request.get_json(silent=True)
@@ -512,13 +520,15 @@ def sincronizar_esp32():
         comandos = comandos_vigentes()
         estado_sistema["cola_comandos"] = []
         manchas = analisis["porcentaje_manchas"] if analisis else 0.0
+        moho = analisis["porcentaje_moho"] if analisis else 0.0
         fruta = analisis["fruta_predicha"] if analisis else None
         return jsonify({
             "ok": True,
             "fruta": fruta or "Ninguna",
             "porcentaje_manchas": manchas,
+            "porcentaje_moho": moho,
             "estado_diagnosticado": diagnosticar_estado(
-                int(datos.get("gas_adc", 0)), manchas, fruta, float(datos.get("peso_gramos", 0)),
+                int(datos.get("gas_adc", 0)), manchas, fruta, float(datos.get("peso_gramos", 0)), moho,
             ),
             "comandos": comandos,
         })
@@ -554,6 +564,7 @@ def obtener_estado():
             "alerta_enviada_esp32": estado_sistema["alerta_enviada_esp32"],
             "lectura_actual": estado_sistema["lectura_actual"],
             "estado_diagnosticado": estado_actual_diagnosticado(),
+            "descripcion_estado": DESCRIPCION_ESTADO.get(estado_actual_diagnosticado(), ""),
             "comandos_pendientes": comandos_vigentes(),
             "historial": list(estado_sistema["historial"])[-PUNTOS_HISTORIAL_RESPUESTA:],
             "tara_aplicada": estado_sistema["tara_aplicada"],
@@ -587,7 +598,7 @@ def aplicar_modo(modo):
 
 @app.get("/api/dataset")
 def listar_dataset():
-    """Las muestras del dataset (15 por fruta y estado) para la galería filtrable."""
+    """Las 105 muestras del dataset para la galería filtrable."""
     return jsonify({"ok": True, "total": len(muestras_dataset), "muestras": muestras_dataset})
 
 
@@ -681,7 +692,7 @@ def analizar_foto_subida():
             # Sin patrón del dataset: estimamos un peso típico de la fruta
             # predicha y un gas acorde al estado visual.
             peso_tipico = {"Manzana": 170.0, "Banano": 130.0, "Naranja": 180.0}[analisis["fruta_predicha"]]
-            gas_tipico = {"FRESCA": 1000, "MADURA": 2000, "SOBREMADURA": 3000}[analisis["estado_por_vision"]]
+            gas_tipico = {"FRESCA": 1000, "MADURA": 2000, "PODRIDA": 3000}[analisis["estado_por_vision"]]
             gas = int(agregar_ruido(gas_tipico, gas_tipico * 0.03))
             lectura = {"peso_gramos": round(agregar_ruido(peso_tipico, 1.5), 1),
                        "gas_adc": gas, "voltaje_adc": adc_a_voltaje(gas)}
@@ -736,7 +747,7 @@ def resumir_pruebas():
     with candado_estado:
         pruebas = list(estado_sistema["registro_pruebas"])
 
-    estados = ["FRESCA", "MADURA", "SOBREMADURA"]
+    estados = ["FRESCA", "MADURA", "PODRIDA"]
     matriz_estados = [[0] * len(estados) for _ in estados]
     filas = []
     for prueba in pruebas:
@@ -811,6 +822,7 @@ def construir_reporte_actual():
         "gas_adc": lectura["gas_adc"],
         "voltaje": lectura["voltaje_adc"],
         "manchas": analisis["porcentaje_manchas"],
+        "moho": analisis["porcentaje_moho"],
         "confianza": analisis["confianza"] * 100,
         "modo": estado_sistema["modo"],
         "version": analisis["version"],
@@ -896,7 +908,9 @@ def enviar_reporte_telegram():
     if clave and not compare_digest(clave_recibida.encode(), clave.encode()):
         return respuesta_error("Clave de reporte incorrecta.", 403)
     if not bot_telegram.configurado():
-        return respuesta_error("Telegram no está configurado (TELEGRAM_TOKEN y TELEGRAM_CHAT_ID en .env).", 503)
+        return respuesta_error(
+            "El bot de Telegram no está configurado en este servidor. En Render: tu servicio → Environment → "
+            "agrega TELEGRAM_TOKEN y TELEGRAM_CHAT_ID (los de tu .env) y guarda. En local: archivo .env.", 503)
     with candado_estado:
         reporte = construir_reporte_actual()
     if not reporte:
@@ -950,7 +964,7 @@ def revisar_sistema():
         print(f"[SISTEMA] ESP32 {'CONECTADO' if conectado else 'DESCONECTADO'} ({canal})")
         bot_telegram.notificar_conexion_esp32(conectado, canal)
 
-    if not reporte or reporte["estado"] not in ("FRESCA", "MADURA", "SOBREMADURA"):
+    if not reporte or reporte["estado"] not in ("FRESCA", "MADURA", "PODRIDA"):
         vigilante["clave_candidata"] = None
         return
     clave = (reporte["version"], reporte["estado"])

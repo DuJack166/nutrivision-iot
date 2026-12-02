@@ -18,10 +18,10 @@
  *       se pulsan en la web o en el bot de Telegram (~0,2 s).
  *    3. Respaldo HTTP: si el broker MQTT no responde, sincroniza cada 2 s con
  *       POST /api/esp32/sincronizar (el método de la versión anterior).
- *    4. Calcula calorías, azúcares y el estado (FRESCA / MADURA / SOBREMADURA)
+ *    4. Calcula calorías, azúcares y el estado (FRESCA / MADURA / PODRIDA)
  *       con las MISMAS reglas que usa el servidor.
  *    5. Muestra todo en la OLED, colorea el LED RGB, suena el buzzer y, en
- *       SOBREMADURA, publica la alerta (una sola vez por evento): el bot de
+ *       PODRIDA, publica la alerta (una sola vez por evento): el bot de
  *       Telegram del servidor la reenvía al celular con foto y datos.
  *    6. Respaldo sin servidor: por el monitor serial se puede escribir
  *       1 (Manzana), 2 (Banano), 3 (Naranja) o un JSON
@@ -126,8 +126,11 @@ constexpr uint16_t UMBRAL_GAS_FRESCA = 1500;
 constexpr uint16_t UMBRAL_GAS_MADURA = 2500;
 constexpr float UMBRAL_MANCHAS_FRESCA = 15.0f;
 constexpr float UMBRAL_MANCHAS_MADURA = 35.0f;
-// El banano se llena de pecas al madurar: tolera más manchas antes de SOBREMADURA.
+// El banano se llena de pecas al madurar: tolera más manchas antes de PODRIDA.
 constexpr float UMBRAL_MANCHAS_MADURA_BANANO = 52.0f;
+// Moho visible (gris, blanco o verde-azulado): con 8 % o más, la fruta está
+// PODRIDA aunque el resto de la cáscara se vea bien.
+constexpr float UMBRAL_MOHO_PODRIDA = 8.0f;
 
 // Tiempos no bloqueantes con millis(): el loop nunca se detiene esperando.
 constexpr unsigned long INTERVALO_SENSORES_MS = 100;
@@ -163,11 +166,11 @@ constexpr unsigned long DURACION_PRUEBA_LED_MS = 2000;
 // que usa la interfaz web.
 constexpr uint16_t FRECUENCIA_FRESCA_HZ = 1200;
 constexpr uint16_t FRECUENCIA_MADURA_HZ = 1500;
-constexpr uint16_t FRECUENCIA_SOBREMADURA_HZ = 2000;
+constexpr uint16_t FRECUENCIA_PODRIDA_HZ = 2000;
 constexpr uint16_t FRECUENCIA_PRUEBA_HZ = 2000;
 constexpr unsigned long DURACION_PITIDO_FRESCA_MS = 120;
 constexpr unsigned long DURACION_PITIDO_MADURA_MS = 150;
-constexpr unsigned long DURACION_PITIDO_SOBREMADURA_MS = 250;
+constexpr unsigned long DURACION_PITIDO_PODRIDA_MS = 250;
 constexpr unsigned long DURACION_PITIDO_PRUEBA_MS = 200;
 
 // ============================================================================
@@ -189,7 +192,7 @@ constexpr uint8_t CANTIDAD_FRUTAS = sizeof(TABLA_NUTRICIONAL) / sizeof(TABLA_NUT
 // ============================================================================
 //  5. ESTADO GLOBAL ORGANIZADO
 // ============================================================================
-enum class EstadoFruta { Espera, Fresca, Madura, Sobremadura };
+enum class EstadoFruta { Espera, Fresca, Madura, Podrida };
 
 struct PitidoBuzzer {
   bool estaSonando = false;
@@ -205,6 +208,7 @@ struct EstadoSistema {
   // Visión artificial (llega del servidor o del monitor serial)
   String frutaDetectada = "Ninguna";
   float porcentajeManchas = 0.0f;
+  float porcentajeMoho = 0.0f;
   String ultimaFrutaServidor = "Ninguna";
   float ultimasManchasServidor = -1.0f;
 
@@ -270,7 +274,7 @@ const char* nombreEstado(EstadoFruta estadoFruta) {
   switch (estadoFruta) {
     case EstadoFruta::Fresca: return "FRESCA";
     case EstadoFruta::Madura: return "MADURA";
-    case EstadoFruta::Sobremadura: return "SOBREMADURA";
+    case EstadoFruta::Podrida: return "PODRIDA";
     default: return "ESPERA";
   }
 }
@@ -293,11 +297,29 @@ float obtenerUmbralManchasMadura(const String& fruta) {
   return fruta == "Banano" ? UMBRAL_MANCHAS_MADURA_BANANO : UMBRAL_MANCHAS_MADURA;
 }
 
+/** Solo el banano madura "a la vista" (pecas cafés). En la manzana y la
+ *  naranja una mancha café ya es pudrición y la madurez la detecta el gas. */
+bool frutaMaduraSeVe(const String& fruta) {
+  return fruta == "Banano";
+}
+
 /** Reglas de estado: basta con que UN indicador supere su límite para subir
- *  el nivel de alerta (criterio conservador). Iguales a reglas_estado.py. */
-EstadoFruta clasificarEstado(float pesoGramos, uint16_t gasAdc, float porcentajeManchas, const String& fruta) {
+ *  el nivel de alerta (criterio conservador). Iguales a reglas_estado.py:
+ *    1. Moho >= 8 %                                  -> PODRIDA
+ *    2. Manzana/naranja con manchas >= 15 %          -> PODRIDA
+ *    3. Gas < 1500 y manchas < 15 %                  -> FRESCA
+ *    4. Gas < 2500 y manchas < 35 % (banano: 52 %)   -> MADURA
+ *    5. Cualquier otro caso                          -> PODRIDA (no apta) */
+EstadoFruta clasificarEstado(float pesoGramos, uint16_t gasAdc, float porcentajeManchas,
+                             float porcentajeMoho, const String& fruta) {
   if (pesoGramos <= UMBRAL_PESO_MINIMO_G) {
     return EstadoFruta::Espera;
+  }
+  if (porcentajeMoho >= UMBRAL_MOHO_PODRIDA) {
+    return EstadoFruta::Podrida;
+  }
+  if (!frutaMaduraSeVe(fruta) && porcentajeManchas >= UMBRAL_MANCHAS_FRESCA) {
+    return EstadoFruta::Podrida;
   }
   if (gasAdc < UMBRAL_GAS_FRESCA && porcentajeManchas < UMBRAL_MANCHAS_FRESCA) {
     return EstadoFruta::Fresca;
@@ -305,7 +327,7 @@ EstadoFruta clasificarEstado(float pesoGramos, uint16_t gasAdc, float porcentaje
   if (gasAdc < UMBRAL_GAS_MADURA && porcentajeManchas < obtenerUmbralManchasMadura(fruta)) {
     return EstadoFruta::Madura;
   }
-  return EstadoFruta::Sobremadura;
+  return EstadoFruta::Podrida;
 }
 
 // ---------------------------------------------------------------- Actuadores
@@ -338,7 +360,7 @@ void emitirPitidoDeEstado(EstadoFruta estadoFruta) {
   switch (estadoFruta) {
     case EstadoFruta::Fresca: emitirPitido(FRECUENCIA_FRESCA_HZ, DURACION_PITIDO_FRESCA_MS); break;
     case EstadoFruta::Madura: emitirPitido(FRECUENCIA_MADURA_HZ, DURACION_PITIDO_MADURA_MS); break;
-    case EstadoFruta::Sobremadura: emitirPitido(FRECUENCIA_SOBREMADURA_HZ, DURACION_PITIDO_SOBREMADURA_MS); break;
+    case EstadoFruta::Podrida: emitirPitido(FRECUENCIA_PODRIDA_HZ, DURACION_PITIDO_PODRIDA_MS); break;
     default: break;
   }
 }
@@ -361,7 +383,7 @@ void actualizarLed() {
   switch (estado.estadoActual) {
     case EstadoFruta::Fresca: escribirColorLed(false, true, false); break;       // Verde
     case EstadoFruta::Madura: escribirColorLed(true, true, false); break;        // Amarillo (R+G)
-    case EstadoFruta::Sobremadura: escribirColorLed(true, false, false); break;  // Rojo
+    case EstadoFruta::Podrida: escribirColorLed(true, false, false); break;  // Rojo
     default: escribirColorLed(false, false, true); break;                        // Azul (espera)
   }
 }
@@ -380,13 +402,14 @@ void enviarAlertaTelegram() {
   }
   // Redacción técnica: el MQ-135 no es selectivo a etileno y la cámara solo
   // ve la superficie; por eso se habla de "indicadores" y no de certezas.
-  String mensaje = "NutriVision - Aviso de deterioro avanzado\n";
+  String mensaje = "NutriVision - FRUTA PODRIDA: NO APTA PARA EL CONSUMO\n";
   mensaje += "Fruta: " + estado.frutaDetectada + "\n";
   mensaje += "Peso: " + String(estado.pesoGramos, 1) + " g\n";
   mensaje += "Manchas visibles en la cascara: " + String(estado.porcentajeManchas, 1) + " %\n";
+  mensaje += "Moho: " + String(estado.porcentajeMoho, 1) + " %\n";
   mensaje += "Gas MQ-135: " + String(estado.gasAdc) + " ADC (" + String(estado.voltajeAdc, 2) + " V, indicador relativo)\n";
-  mensaje += "Estado: SOBREMADURA (supera los umbrales experimentales del prototipo)\n";
-  mensaje += "Sugerencia: revisar olor, textura y aspecto antes de consumirla. ";
+  mensaje += "Estado: PODRIDA (supera los umbrales experimentales del prototipo)\n";
+  mensaje += "Sugerencia: descartarla y separarla de las demas frutas. ";
   mensaje += "Este aviso combina indicadores indirectos y no reemplaza la inspeccion directa.";
 
   apagarBuzzer();  // El envío HTTPS a Telegram bloquea unos segundos.
@@ -398,7 +421,7 @@ void mostrarAlertaPorSerial() {
   Serial.println(F("=============== ALERTA NUTRIVISION ==============="));
   Serial.printf("Fruta: %s | Peso: %.1f g | Manchas: %.1f %% | Gas: %u ADC\n",
                 estado.frutaDetectada.c_str(), estado.pesoGramos, estado.porcentajeManchas, estado.gasAdc);
-  Serial.println(F("Estado SOBREMADURA: indicadores visuales y de gas sobre los umbrales."));
+  Serial.println(F("Estado PODRIDA: indicadores visuales y de gas sobre los umbrales."));
   Serial.println(F("=================================================="));
 }
 
@@ -421,29 +444,32 @@ void ejecutarComandoRemoto(const String& comando) {
   }
 }
 
-void aplicarDatosDeVision(const String& fruta, float porcentajeManchas, const char* origen) {
+void aplicarDatosDeVision(const String& fruta, float porcentajeManchas, float porcentajeMoho, const char* origen) {
   estado.frutaDetectada = fruta;
   estado.porcentajeManchas = porcentajeManchas;
-  Serial.printf("[Vision:%s] Fruta=%s Manchas=%.1f %%\n", origen, fruta.c_str(), porcentajeManchas);
+  estado.porcentajeMoho = porcentajeMoho;
+  Serial.printf("[Vision:%s] Fruta=%s Manchas=%.1f %% Moho=%.1f %%\n", origen, fruta.c_str(),
+                porcentajeManchas, porcentajeMoho);
 }
 
 void procesarLineaSerial(const String& linea) {
-  if (linea == "1") { aplicarDatosDeVision("Manzana", estado.porcentajeManchas, "SERIAL"); return; }
-  if (linea == "2") { aplicarDatosDeVision("Banano", estado.porcentajeManchas, "SERIAL"); return; }
-  if (linea == "3") { aplicarDatosDeVision("Naranja", estado.porcentajeManchas, "SERIAL"); return; }
+  if (linea == "1") { aplicarDatosDeVision("Manzana", estado.porcentajeManchas, estado.porcentajeMoho, "SERIAL"); return; }
+  if (linea == "2") { aplicarDatosDeVision("Banano", estado.porcentajeManchas, estado.porcentajeMoho, "SERIAL"); return; }
+  if (linea == "3") { aplicarDatosDeVision("Naranja", estado.porcentajeManchas, estado.porcentajeMoho, "SERIAL"); return; }
 
   if (linea.startsWith("{")) {
     JsonDocument documento;
     if (deserializeJson(documento, linea)) {
-      Serial.println(F("[Serial] JSON invalido. Ejemplo: {\"fruta\":\"Banano\",\"manchas\":40.0}"));
+      Serial.println(F("[Serial] JSON invalido. Ejemplo: {\"fruta\":\"Banano\",\"manchas\":40.0,\"moho\":0}"));
       return;
     }
     const String fruta = documento["fruta"] | estado.frutaDetectada.c_str();
     const float manchas = documento["manchas"] | estado.porcentajeManchas;
-    aplicarDatosDeVision(fruta, manchas, "SERIAL");
+    const float moho = documento["moho"] | estado.porcentajeMoho;
+    aplicarDatosDeVision(fruta, manchas, moho, "SERIAL");
     return;
   }
-  Serial.println(F("[Serial] Use 1=Manzana, 2=Banano, 3=Naranja o {\"fruta\":\"Banano\",\"manchas\":40.0}"));
+  Serial.println(F("[Serial] Use 1=Manzana, 2=Banano, 3=Naranja o {\"fruta\":\"Banano\",\"manchas\":40.0,\"moho\":0}"));
 }
 
 // ---------------------------------------------------------------- Wi-Fi
@@ -536,7 +562,8 @@ void alRecibirMensajeMqtt(char* tema, byte* contenido, unsigned int longitud) {
     const long version = mensaje["version"] | 0L;
     if (version != estado.ultimaVersionVision) {
       estado.ultimaVersionVision = version;
-      aplicarDatosDeVision(mensaje["fruta"] | "Ninguna", mensaje["porcentaje_manchas"] | 0.0f, "MQTT");
+      aplicarDatosDeVision(mensaje["fruta"] | "Ninguna", mensaje["porcentaje_manchas"] | 0.0f,
+                           mensaje["porcentaje_moho"] | 0.0f, "MQTT");
     }
   }
 }
@@ -609,7 +636,8 @@ void publicarAlertaMqtt() {
   alerta["peso_gramos"] = roundf(estado.pesoGramos * 10.0f) / 10.0f;
   alerta["gas_adc"] = estado.gasAdc;
   alerta["porcentaje_manchas"] = estado.porcentajeManchas;
-  alerta["estado"] = "SOBREMADURA";
+  alerta["porcentaje_moho"] = estado.porcentajeMoho;
+  alerta["estado"] = "PODRIDA";
   char cuerpo[TAMANO_BUFFER_MQTT];
   const size_t longitud = serializeJson(alerta, cuerpo, sizeof(cuerpo));
   clienteMqtt.publish(TEMA_ALERTAS, reinterpret_cast<const uint8_t*>(cuerpo), longitud, false);
@@ -706,7 +734,7 @@ void sincronizarConServidor() {
   const bool visionNueva = frutaServidor != estado.ultimaFrutaServidor
                            || manchasServidor != estado.ultimasManchasServidor;
   if (frutaServidor != "Ninguna" && visionNueva) {
-    aplicarDatosDeVision(frutaServidor, manchasServidor, "SERVIDOR");
+    aplicarDatosDeVision(frutaServidor, manchasServidor, respuesta["porcentaje_moho"] | 0.0f, "SERVIDOR");
   }
   estado.ultimaFrutaServidor = frutaServidor;
   estado.ultimasManchasServidor = manchasServidor;
@@ -737,10 +765,10 @@ void calcularNutrientesYEstado() {
 
   estado.estadoAnterior = estado.estadoActual;
   estado.estadoActual = clasificarEstado(
-      estado.pesoGramos, estado.gasAdc, estado.porcentajeManchas, estado.frutaDetectada);
+      estado.pesoGramos, estado.gasAdc, estado.porcentajeManchas, estado.porcentajeMoho, estado.frutaDetectada);
 
   // El pitido suena UNA sola vez, en el instante en que cambia el estado
-  // (p. ej. estadoAnterior != SOBREMADURA y estadoActual == SOBREMADURA);
+  // (p. ej. estadoAnterior != PODRIDA y estadoActual == PODRIDA);
   // mientras el estado se mantiene, el buzzer queda en silencio.
   if (estado.estadoActual != estado.estadoAnterior) {
     emitirPitidoDeEstado(estado.estadoActual);
@@ -750,7 +778,7 @@ void calcularNutrientesYEstado() {
   if (!hayFrutaSobreBascula) {
     estado.alertaEnviada = false;
   }
-  if (estado.estadoActual == EstadoFruta::Sobremadura && !estado.alertaEnviada) {
+  if (estado.estadoActual == EstadoFruta::Podrida && !estado.alertaEnviada) {
     estado.alertaPendiente = true;
     estado.alertaEnviada = true;  // Bandera antispam: una sola alerta por evento.
   }
@@ -806,7 +834,7 @@ void actualizarPantallaOLED() {
     pantalla.setCursor(0, 14);
     pantalla.printf("%s %.1fg", estado.frutaDetectada.c_str(), estado.pesoGramos);
     pantalla.setCursor(0, 24);
-    pantalla.printf("Gas:%u Man:%.0f%%", estado.gasAdc, estado.porcentajeManchas);
+    pantalla.printf("G:%u M:%.0f%% Moho:%.0f%%", estado.gasAdc, estado.porcentajeManchas, estado.porcentajeMoho);
     pantalla.setCursor(0, 34);
     pantalla.printf("%.0fkcal %.1fg azucar", estado.caloriasEstimadas, estado.azucaresEstimados);
     // Estado en video inverso para que se lea de lejos.
@@ -814,6 +842,9 @@ void actualizarPantallaOLED() {
     pantalla.setTextColor(SSD1306_BLACK);
     pantalla.setCursor(4, 52);
     pantalla.print(nombreEstado(estado.estadoActual));
+    if (estado.estadoActual == EstadoFruta::Podrida) {
+      pantalla.print(F(" - NO APTA"));  // No apta para el consumo.
+    }
   }
   pantalla.display();
 }

@@ -1,14 +1,25 @@
 """
-preparar_dataset.py - Selecciona las 135 fotos de demostración de NutriVision.
+preparar_dataset.py - Selecciona las 105 fotos de demostración de NutriVision.
 
-Galería balanceada: 15 fotos por cada fruta y cada estado
-    3 frutas (Manzana, Banano, Naranja) × 3 estados (FRESCA, MADURA,
-    SOBREMADURA) × 15 fotos = 135 fotos.
+Galería: 15 fotos por cada combinación fruta-estado que EXISTE en Kaggle
+    Manzana: FRESCA, PODRIDA          -> 30
+    Banano:  FRESCA, MADURA, PODRIDA  -> 45
+    Naranja: FRESCA, PODRIDA          -> 30      Total: 105 fotos.
 
-¿Cómo se decide el estado de cada foto? Con su % de manchas REAL (OpenCV):
-    FRESCA      -> carpeta "fresh"  y manchas < 12 %
-    MADURA      -> carpeta "rotten" y manchas entre 15 % y 33 %  (banano: 15-48 %)
-    SOBREMADURA -> carpeta "rotten" y manchas >= 38 %             (banano: >= 56 %)
+¿Por qué no hay manzanas ni naranjas MADURAS en la galería?
+    Kaggle solo tiene frutas "fresh" y "rotten". Una manzana o naranja madura
+    se ve casi igual que una fresca (su madurez la detecta el GAS del MQ-135,
+    ver reglas_estado.py); las "rotten" con pocas manchas igual tienen
+    pudrición café o moho: no son comestibles. Antes se etiquetaban como
+    MADURA y el sistema le decía al usuario que una naranja con moho estaba
+    "madura". El banano sí madura a la vista: sus pecas cafés.
+
+¿Cómo se decide el estado de cada foto? Con su % de manchas y de MOHO reales (OpenCV):
+    FRESCA  -> carpeta "fresh"  y manchas < 12 %  y  moho < 2 %
+    MADURA  -> (solo banano) carpeta "rotten", pecas 15-48 %, moho < 2 % y
+               la cáscara sigue AMARILLA en al menos 25 % (no negra).
+    PODRIDA -> carpeta "rotten" y (manchas >= 20 % (banano: >= 56 %) o moho >= 10 %):
+               moho o descomposición, NO apta para el consumo.
 Los rangos dejan un MARGEN respecto a los umbrales del firmware (15 % y 35 %;
 banano 52 %, ver reglas_estado.py). Así una foto MADURA nunca queda pegada al
 límite y la etiqueta coincide con lo que ve el diagnóstico.
@@ -19,7 +30,7 @@ de manchas quedaba como MADURA y una manzana con 11 % también.
     1. test, fotos originales ("Screen Shot ...").
     2. test, copias volteadas verticalmente (misma foto sin bordes negros).
     3. train, originales y volteadas: SOLO si test no alcanza. Pasa con las
-       naranjas SOBREMADURA (test solo tiene 7 limpias). entrenar_modelo.py
+       naranjas PODRIDA (test solo tiene 7 limpias). entrenar_modelo.py
        excluye del entrenamiento esas fotos y TODAS sus variantes, así la red
        se sigue evaluando sobre fotos que nunca vio.
     Nunca se usan copias rotadas o desplazadas (dejan esquinas negras) ni
@@ -47,7 +58,7 @@ import numpy as np
 
 from motor_vision import (
     analizar_imagen, calcular_firma_visual, cargar_imagen_bgr,
-    redimensionar_para_analisis, son_fotos_duplicadas,
+    redimensionar_para_analisis, segmentar_fruta, son_fotos_duplicadas,
 )
 
 # ---------------------------------------------------------------------------
@@ -60,8 +71,13 @@ ARCHIVO_METADATA = CARPETA_PROYECTO / "datos_dataset.json"
 
 FOTOS_POR_FRUTA_Y_ESTADO = 15
 FRUTAS = ["Manzana", "Banano", "Naranja"]
-ESTADOS = ["FRESCA", "MADURA", "SOBREMADURA"]
-TOTAL_ESPERADO = FOTOS_POR_FRUTA_Y_ESTADO * len(FRUTAS) * len(ESTADOS)  # 135
+ESTADOS = ["FRESCA", "MADURA", "PODRIDA"]
+ESTADOS_POR_FRUTA = {
+    "Manzana": ["FRESCA", "PODRIDA"],
+    "Banano": ["FRESCA", "MADURA", "PODRIDA"],
+    "Naranja": ["FRESCA", "PODRIDA"],
+}
+TOTAL_ESPERADO = FOTOS_POR_FRUTA_Y_ESTADO * sum(len(e) for e in ESTADOS_POR_FRUTA.values())  # 105
 SEMILLA = 42  # semilla fija: cada ejecución selecciona exactamente las mismas fotos
 
 # Carpetas de Kaggle de cada fruta.
@@ -71,9 +87,17 @@ CARPETA_PODRIDA = {"Manzana": "rottenapples", "Banano": "rottenbanana", "Naranja
 # Rango de % de manchas aceptado para cada estado: (mínimo, máximo) inclusivo.
 RANGO_MANCHAS = {
     "FRESCA":      {"Manzana": (0, 11.99), "Banano": (0, 11.99), "Naranja": (0, 11.99)},
-    "MADURA":      {"Manzana": (15, 33),   "Banano": (15, 48),   "Naranja": (15, 33)},
-    "SOBREMADURA": {"Manzana": (38, 100),  "Banano": (56, 100),  "Naranja": (38, 100)},
+    "MADURA":      {"Banano": (15, 48)},
+    "PODRIDA":     {"Manzana": (20, 100),  "Banano": (56, 100),  "Naranja": (20, 100)},
 }
+# Banano MADURO: al menos 25 % de la cáscara todavía amarilla (pecas sobre
+# amarillo). Un banano negro o gris por completo ya está podrido.
+AMARILLO_MINIMO_BANANO_MADURO = 25.0
+# Moho: las frescas y maduras no pueden tener moho (margen bajo el umbral
+# de 8 % de reglas_estado.py); con 10 % o más de moho la foto es PODRIDA
+# aunque sus manchas estén por debajo de 38 %.
+MOHO_MAXIMO_SIN_MOHO = 2.0
+MOHO_MINIMO_PODRIDA = 10.0
 
 # Calidad del fondo: al menos el 90 % del borde de la foto debe ser claro y
 # sin color (como el plato blanco de la báscula).
@@ -92,11 +116,11 @@ RANGO_PESO_G = {
 }
 
 # Lectura ADC esperada del MQ-135 coherente con los umbrales del firmware:
-#   FRESCA < 1500  |  MADURA < 2500  |  SOBREMADURA >= 2500
+#   FRESCA < 1500  |  MADURA < 2500  |  PODRIDA >= 2500
 RANGO_GAS_ADC = {
     "FRESCA":      (600, 1400),
     "MADURA":      (1600, 2400),
-    "SOBREMADURA": (2600, 3600),
+    "PODRIDA":     (2600, 3600),
 }
 
 
@@ -139,6 +163,26 @@ def listar_candidatas(carpeta, generador_aleatorio):
     return grupos
 
 
+def calcular_porcentaje_amarillo(archivo):
+    """% de la fruta que es amarillo vivo (matiz 18-35, saturación y brillo altos)."""
+    imagen_bgr = redimensionar_para_analisis(cargar_imagen_bgr(archivo))
+    mascara_fruta, _, imagen_hsv, _ = segmentar_fruta(imagen_bgr)
+    matiz, saturacion, brillo = cv2.split(imagen_hsv)
+    amarillo = (matiz >= 18) & (matiz <= 35) & (saturacion > 80) & (brillo > 120) & (mascara_fruta > 0)
+    return 100.0 * np.count_nonzero(amarillo) / max(np.count_nonzero(mascara_fruta), 1)
+
+
+def cumple_criterio(estado, manchas, moho, manchas_minimas, manchas_maximas, archivo):
+    """¿La foto encaja en el estado? (ver criterios al inicio del archivo)."""
+    if estado == "PODRIDA":
+        return manchas >= manchas_minimas or moho >= MOHO_MINIMO_PODRIDA
+    if not (manchas_minimas <= manchas <= manchas_maximas and moho < MOHO_MAXIMO_SIN_MOHO):
+        return False
+    if estado == "MADURA":
+        return calcular_porcentaje_amarillo(archivo) >= AMARILLO_MINIMO_BANANO_MADURO
+    return True
+
+
 def seleccionar_fotos(fruta, estado, generador_aleatorio, fotos_base_usadas, firmas_usadas, cache_analisis):
     """
     Recorre las candidatas y se queda con las primeras 15 que:
@@ -159,9 +203,11 @@ def seleccionar_fotos(fruta, estado, generador_aleatorio, fotos_base_usadas, fir
         if archivo not in cache_analisis:
             analisis = analizar_imagen(archivo, incluir_imagen_anotada=False)
             valida = analisis["segmentacion_valida"] and tiene_fondo_claro(archivo)
-            cache_analisis[archivo] = analisis["porcentaje_manchas"] if valida else None
-        manchas = cache_analisis[archivo]
-        if manchas is None or not (manchas_minimas <= manchas <= manchas_maximas):
+            cache_analisis[archivo] = (analisis["porcentaje_manchas"], analisis["porcentaje_moho"]) if valida else None
+        if cache_analisis[archivo] is None:
+            continue
+        manchas, moho = cache_analisis[archivo]
+        if not cumple_criterio(estado, manchas, moho, manchas_minimas, manchas_maximas, archivo):
             continue
 
         firma = calcular_firma_visual(archivo)
@@ -170,7 +216,8 @@ def seleccionar_fotos(fruta, estado, generador_aleatorio, fotos_base_usadas, fir
 
         fotos_base_usadas.add(clave_base)
         firmas_usadas.append(firma)
-        seleccionadas.append({"carpeta": carpeta, "division": division, "archivo": archivo, "manchas": manchas})
+        seleccionadas.append({"carpeta": carpeta, "division": division, "archivo": archivo,
+                              "manchas": manchas, "moho": moho})
         if len(seleccionadas) == FOTOS_POR_FRUTA_Y_ESTADO:
             return seleccionadas
 
@@ -201,7 +248,7 @@ def main():
     cache_analisis = {}
 
     for fruta in FRUTAS:
-        for estado in ESTADOS:
+        for estado in ESTADOS_POR_FRUTA[fruta]:
             fotos = seleccionar_fotos(
                 fruta, estado, generador_aleatorio, fotos_base_usadas, firmas_usadas, cache_analisis
             )
@@ -217,6 +264,7 @@ def main():
                     "archivo_origen": foto["archivo"].name,
                     "ruta_imagen": f"static/dataset/{nombre_salida}",
                     "porcentaje_manchas": foto["manchas"],
+                    "porcentaje_moho": foto["moho"],
                     "peso_patron_g": round(generador_aleatorio.uniform(*RANGO_PESO_G[fruta]), 1),
                     "gas_esperado_adc": generador_aleatorio.randint(*RANGO_GAS_ADC[estado]),
                 })
@@ -230,13 +278,14 @@ def main():
 
     print("Resumen por fruta y estado:")
     for fruta in FRUTAS:
-        for estado in ESTADOS:
+        for estado in ESTADOS_POR_FRUTA[fruta]:
             grupo = [m for m in metadata if m["fruta"] == fruta and m["estado_real"] == estado]
             manchas = [m["porcentaje_manchas"] for m in grupo]
+            con_moho = sum(m["porcentaje_moho"] >= MOHO_MINIMO_PODRIDA for m in grupo)
             desde_train = sum(m["division_origen"] == "train" for m in grupo)
             volteadas = sum(m["archivo_origen"].startswith(PREFIJO_VOLTEO) for m in grupo)
             print(f"  {fruta:8s} {estado:12s}: {len(grupo):2d} fotos | manchas {min(manchas):5.1f}% a "
-                  f"{max(manchas):5.1f}% | volteadas: {volteadas:2d} | de train: {desde_train:2d}")
+                  f"{max(manchas):5.1f}% | con moho: {con_moho:2d} | volteadas: {volteadas:2d} | de train: {desde_train:2d}")
     print(f"\nTotal: {total_fotos} fotos en {CARPETA_SALIDA}")
     print(f"Metadata: {ARCHIVO_METADATA}")
 

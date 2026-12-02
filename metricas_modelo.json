@@ -1,21 +1,21 @@
 {
-  "fecha_entrenamiento": "2026-12-02T13:28:41",
-  "modelo": "Comité de 5 MLPClassifier (scikit-learn, voto suave)",
+  "fecha_entrenamiento": "2026-12-02T15:29:38",
+  "modelo": "MobileNetV2 (ONNX) + comité de 5 MLPClassifier",
   "arquitectura": {
-    "entradas": 223,
+    "entradas": 1504,
     "capas_ocultas": [
       128,
       64
     ],
     "salidas": 3,
     "activacion": "relu",
-    "epocas": 33,
+    "epocas": 16,
     "epocas_por_red": [
-      38,
-      46,
-      22,
-      29,
-      32
+      17,
+      14,
+      12,
+      18,
+      17
     ],
     "redes_en_comite": 5,
     "regularizacion_alpha": 1.0,
@@ -23,21 +23,38 @@
   },
   "datos": {
     "ruta_entrenamiento": "dataset_crudo/dataset/train",
-    "ruta_prueba": "static/dataset (15 por fruta y estado; test de Kaggle, completado con train solo donde test no alcanzó)",
-    "fotos_entrenamiento": 9564,
-    "fotos_prueba": 135,
-    "fotos_descartadas_entrenamiento": 99,
-    "fotos_train_excluidas_por_fuga": 893,
-    "fotos_train_excluidas_por_gemela_visual": 168,
-    "nota_fuga": "Kaggle separó train/test después del aumento de datos; se excluyeron de train todas las variantes de las 135 fotos de prueba y las fotos visualmente idénticas con otro nombre."
+    "ruta_prueba": "static/dataset (105 fotos: 15 por cada fruta-estado que existe en Kaggle; manzana y naranja no tienen MADURA visible)",
+    "fotos_entrenamiento": 17253,
+    "fotos_prueba": 105,
+    "fotos_descartadas_entrenamiento": 203,
+    "fotos_train_excluidas_por_fuga": 686,
+    "fotos_train_excluidas_por_gemela_visual": 100,
+    "nota_fuga": "Kaggle separó train/test después del aumento de datos; se excluyeron de train todas las variantes de las 105 fotos de prueba y las fotos visualmente idénticas con otro nombre."
   },
-  "exactitud": 0.9407,
+  "exactitud": 1.0,
+  "comparacion_versiones": [
+    {
+      "version": "v1",
+      "exactitud": 0.9524,
+      "descripcion": "1 MLP, 44 características de color"
+    },
+    {
+      "version": "v2",
+      "exactitud": 0.9714,
+      "descripcion": "5 MLP, 223 características de color, forma, textura y bordes"
+    },
+    {
+      "version": "v3",
+      "exactitud": 1.0,
+      "descripcion": "MobileNetV2 (transfer learning) + 5 MLP, 1504 características"
+    }
+  ],
   "por_fruta": {
     "Manzana": {
-      "precision": 0.8936,
-      "recall": 0.9333,
-      "f1": 0.913,
-      "soporte": 45
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "soporte": 30
     },
     "Banano": {
       "precision": 1.0,
@@ -46,16 +63,16 @@
       "soporte": 45
     },
     "Naranja": {
-      "precision": 0.9302,
-      "recall": 0.8889,
-      "f1": 0.9091,
-      "soporte": 45
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "soporte": 30
     }
   },
   "exactitud_por_estado": {
-    "FRESCA": 0.9778,
-    "MADURA": 0.9778,
-    "SOBREMADURA": 0.8667
+    "FRESCA": 1.0,
+    "MADURA": 1.0,
+    "PODRIDA": 1.0
   },
   "matriz_confusion": {
     "etiquetas": [
@@ -65,9 +82,9 @@
     ],
     "valores": [
       [
-        42,
+        30,
         0,
-        3
+        0
       ],
       [
         0,
@@ -75,54 +92,13 @@
         0
       ],
       [
-        5,
         0,
-        40
+        0,
+        30
       ]
     ]
   },
-  "errores": [
-    {
-      "fruta_real": "Manzana",
-      "fruta_predicha": "Naranja",
-      "estado_real": "FRESCA"
-    },
-    {
-      "fruta_real": "Manzana",
-      "fruta_predicha": "Naranja",
-      "estado_real": "SOBREMADURA"
-    },
-    {
-      "fruta_real": "Manzana",
-      "fruta_predicha": "Naranja",
-      "estado_real": "SOBREMADURA"
-    },
-    {
-      "fruta_real": "Naranja",
-      "fruta_predicha": "Manzana",
-      "estado_real": "MADURA"
-    },
-    {
-      "fruta_real": "Naranja",
-      "fruta_predicha": "Manzana",
-      "estado_real": "SOBREMADURA"
-    },
-    {
-      "fruta_real": "Naranja",
-      "fruta_predicha": "Manzana",
-      "estado_real": "SOBREMADURA"
-    },
-    {
-      "fruta_real": "Naranja",
-      "fruta_predicha": "Manzana",
-      "estado_real": "SOBREMADURA"
-    },
-    {
-      "fruta_real": "Naranja",
-      "fruta_predicha": "Manzana",
-      "estado_real": "SOBREMADURA"
-    }
-  ],
+  "errores": [],
   "estado": {
     "exactitud_solo_vision": 1.0,
     "exactitud_fusion_gas": 1.0,
@@ -135,7 +111,7 @@
       "etiquetas": [
         "FRESCA",
         "MADURA",
-        "SOBREMADURA"
+        "PODRIDA"
       ],
       "valores": [
         [
@@ -145,7 +121,7 @@
         ],
         [
           0,
-          45,
+          15,
           0
         ],
         [

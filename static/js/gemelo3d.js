@@ -27,7 +27,7 @@ const COLORES_ESTADO = {
   ESPERA: 0x3b82f6,
   FRESCA: 0x22c55e,
   MADURA: 0xfacc15,
-  SOBREMADURA: 0xef4444,
+  PODRIDA: 0xef4444,
 };
 const MAXIMO_PARTICULAS = 520;
 const ALTURA_PLATO = 1.62;
@@ -419,44 +419,44 @@ const ALTO_TEXTURA = 256;
  * Colores de cáscara por fruta y estado:
  *   FRESCA      -> color vivo y brillante (rugosidad baja = cáscara lisa).
  *   MADURA      -> color algo más apagado.
- *   SOBREMADURA -> piel oscurecida y opaca (rugosidad alta).
+ *   PODRIDA -> piel oscurecida y opaca (rugosidad alta).
  * `puntas` es el color de los extremos del banano (verde cuando está fresco).
  */
 const PALETAS_CASCARA = {
   Manzana: {
     FRESCA:      { base: "#cc1f2b", sombra: "#8f1018", rugosidad: 0.3 },
     MADURA:      { base: "#b3292a", sombra: "#7a1a15", rugosidad: 0.45 },
-    SOBREMADURA: { base: "#7e3b24", sombra: "#4a2113", rugosidad: 0.85 },
+    PODRIDA: { base: "#7e3b24", sombra: "#4a2113", rugosidad: 0.85 },
   },
   Banano: {
     FRESCA:      { base: "#f6da45", sombra: "#dcbf2e", puntas: "#7fae3a", rugosidad: 0.45 },
     MADURA:      { base: "#efbf2c", sombra: "#c9971d", puntas: "#5a3a18", rugosidad: 0.55 },
-    SOBREMADURA: { base: "#5e4120", sombra: "#2f1f0e", puntas: "#140c06", rugosidad: 0.9 },
+    PODRIDA: { base: "#5e4120", sombra: "#2f1f0e", puntas: "#140c06", rugosidad: 0.9 },
   },
   Naranja: {
     FRESCA:      { base: "#f8951f", sombra: "#e2760a", rugosidad: 0.5 },
     MADURA:      { base: "#e3801b", sombra: "#bd600c", rugosidad: 0.6 },
-    SOBREMADURA: { base: "#a5632b", sombra: "#6b3d18", rugosidad: 0.9 },
+    PODRIDA: { base: "#a5632b", sombra: "#6b3d18", rugosidad: 0.9 },
   },
 };
 
 /**
  * Tipo de mancha por fruta y estado: radio (px de textura) y degradado del
- * centro al borde. MADURA = pecas/manchas marrones moderadas; SOBREMADURA =
+ * centro al borde. MADURA = pecas/manchas marrones moderadas; PODRIDA =
  * lesiones grandes marrón-negro (o moho blanco-verdoso en la naranja).
  */
 const ESTILOS_MANCHA = {
   Manzana: {
     MADURA: { radio: [5, 15], paradas: [[0, "rgba(96,52,20,0.9)"], [0.7, "rgba(124,72,30,0.55)"], [1, "rgba(124,72,30,0)"]] },
-    SOBREMADURA: { radio: [16, 46], paradas: [[0, "rgba(16,10,5,0.97)"], [0.4, "rgba(58,30,12,0.92)"], [0.75, "rgba(112,62,26,0.65)"], [1, "rgba(112,62,26,0)"]] },
+    PODRIDA: { radio: [16, 46], paradas: [[0, "rgba(16,10,5,0.97)"], [0.4, "rgba(58,30,12,0.92)"], [0.75, "rgba(112,62,26,0.65)"], [1, "rgba(112,62,26,0)"]] },
   },
   Banano: {
     MADURA: { radio: [2, 6], paradas: [[0, "rgba(70,38,12,0.95)"], [0.6, "rgba(100,58,20,0.7)"], [1, "rgba(100,58,20,0)"]] },
-    SOBREMADURA: { radio: [10, 38], paradas: [[0, "rgba(10,6,3,0.98)"], [0.55, "rgba(22,14,7,0.9)"], [1, "rgba(30,20,10,0)"]] },
+    PODRIDA: { radio: [10, 38], paradas: [[0, "rgba(10,6,3,0.98)"], [0.55, "rgba(22,14,7,0.9)"], [1, "rgba(30,20,10,0)"]] },
   },
   Naranja: {
     MADURA: { radio: [5, 14], paradas: [[0, "rgba(110,58,18,0.85)"], [0.7, "rgba(140,80,26,0.5)"], [1, "rgba(140,80,26,0)"]] },
-    SOBREMADURA: { radio: [14, 40], paradas: [[0, "rgba(48,28,12,0.95)"], [0.6, "rgba(96,56,22,0.75)"], [1, "rgba(96,56,22,0)"]] },
+    PODRIDA: { radio: [14, 40], paradas: [[0, "rgba(48,28,12,0.95)"], [0.6, "rgba(96,56,22,0.75)"], [1, "rgba(96,56,22,0)"]] },
   },
 };
 
@@ -466,16 +466,16 @@ function aleatorio(minimo, maximo) {
 
 /** Estado válido para pintar (ESPERA u otros valores se tratan como FRESCA). */
 function normalizarEstado(estado) {
-  return ["FRESCA", "MADURA", "SOBREMADURA"].includes(estado) ? estado : "FRESCA";
+  return ["FRESCA", "MADURA", "PODRIDA"].includes(estado) ? estado : "FRESCA";
 }
 
 /**
  * Qué fracción de la cáscara se pinta con manchas. Sale del % REAL de OpenCV,
- * con un mínimo por estado para que MADURA y SOBREMADURA siempre se noten.
+ * con un mínimo por estado para que MADURA y PODRIDA siempre se noten.
  */
 function calcularCobertura(estado, porcentajeManchas) {
   const fraccion = porcentajeManchas / 100;
-  if (estado === "SOBREMADURA") return Math.min(Math.max(fraccion, 0.4), 0.95);
+  if (estado === "PODRIDA") return Math.min(Math.max(fraccion, 0.4), 0.95);
   if (estado === "MADURA") return Math.min(Math.max(fraccion, 0.12), 0.45);
   return Math.min(fraccion, 0.1) * 0.25; // fresca: apenas marcas naturales
 }
@@ -510,7 +510,10 @@ function salpicarManchas(ctx, cobertura, estilo, margenVertical) {
   }
 }
 
-/** Moho de naranja podrida: colonias blanco-verdosas y algodonosas. */
+// % de moho de la fruta que se está construyendo (lo fija colocarFruta).
+let porcentajeMohoActual = 0;
+
+/** Moho de fruta podrida: colonias blanco-verdosas y algodonosas. */
 function dibujarMoho(ctx, cantidadColonias) {
   for (let c = 0; c < cantidadColonias; c++) {
     const x = Math.random() * ANCHO_TEXTURA;
@@ -599,7 +602,7 @@ function crearTexturaCascara(fruta, estado, porcentajeManchas) {
       ctx.fillStyle = punta;
       ctx.fillRect(Math.min(x0, x1), 0, 60, ALTO_TEXTURA);
     }
-    if (estado === "SOBREMADURA") {
+    if (estado === "PODRIDA") {
       // Restos de amarillo opaco bajo las manchas negras.
       salpicarManchas(ctx, 0.12, { radio: [10, 26], paradas: [[0, "rgba(176,132,44,0.55)"], [1, "rgba(176,132,44,0)"]] }, 0);
     }
@@ -614,8 +617,10 @@ function crearTexturaCascara(fruta, estado, porcentajeManchas) {
   } else if (cobertura > 0) {
     salpicarManchas(ctx, cobertura, { radio: [1.5, 4], paradas: [[0, "rgba(110,70,30,0.6)"], [1, "rgba(110,70,30,0)"]] }, margenVertical);
   }
-  if (estado === "SOBREMADURA") {
-    if (fruta === "Naranja") dibujarMoho(ctx, Math.round(3 + cobertura * 8));
+  // Moho proporcional al % REAL que midió OpenCV (en cualquier fruta).
+  if (porcentajeMohoActual > 0) dibujarMoho(ctx, Math.round(2 + porcentajeMohoActual / 4));
+  if (estado === "PODRIDA") {
+    if (fruta === "Naranja" && porcentajeMohoActual === 0) dibujarMoho(ctx, Math.round(3 + cobertura * 8));
     if (fruta === "Manzana") dibujarArrugas(ctx, 40, "rgba(40,20,8,0.45)");
     if (esBanano) dibujarArrugas(ctx, 25, "rgba(5,3,1,0.6)");
   }
@@ -650,11 +655,11 @@ function arrugarGeometria(geometria, amplitud) {
   return geometria;
 }
 
-const AMPLITUD_ARRUGAS = { FRESCA: 0, MADURA: 0.012, SOBREMADURA: 0.06 };
+const AMPLITUD_ARRUGAS = { FRESCA: 0, MADURA: 0.012, PODRIDA: 0.06 };
 
 function materialCascara(textura, paleta, estado) {
   const opciones = { map: textura, roughness: paleta.rugosidad };
-  if (estado !== "FRESCA") Object.assign(opciones, { bumpMap: textura, bumpScale: estado === "SOBREMADURA" ? 0.05 : 0.02 });
+  if (estado !== "FRESCA") Object.assign(opciones, { bumpMap: textura, bumpScale: estado === "PODRIDA" ? 0.05 : 0.02 });
   return material(0xffffff, opciones);
 }
 
@@ -672,17 +677,17 @@ function crearManzana(porcentajeManchas, estado) {
   const geometria = arrugarGeometria(new THREE.LatheGeometry(perfil, 64), AMPLITUD_ARRUGAS[estado]);
   const textura = crearTexturaCascara("Manzana", estado, porcentajeManchas);
   const cuerpo = malla(geometria, materialCascara(textura, PALETAS_CASCARA.Manzana[estado], estado));
-  if (estado === "SOBREMADURA") cuerpo.scale.set(0.96, 0.9, 0.96); // se deshidrata y "se hunde"
+  if (estado === "PODRIDA") cuerpo.scale.set(0.96, 0.9, 0.96); // se deshidrata y "se hunde"
   const tallo = malla(new THREE.CylinderGeometry(0.06, 0.08, 0.7, 8), material(0x5b3a1e), 0.05, 1.55, 0);
   tallo.rotation.z = -0.2;
   grupo.add(cuerpo, tallo);
-  if (estado !== "SOBREMADURA") {
+  if (estado !== "PODRIDA") {
     const hoja = malla(new THREE.SphereGeometry(0.35, 12, 8), material(estado === "FRESCA" ? 0x3f8f2f : 0x7a7a2a), 0.4, 1.7, 0);
     hoja.scale.set(1, 0.15, 0.5);
     hoja.rotation.z = 0.4;
     grupo.add(hoja);
   }
-  grupo.userData.alturaBase = estado === "SOBREMADURA" ? 1.24 : 1.38;
+  grupo.userData.alturaBase = estado === "PODRIDA" ? 1.24 : 1.38;
   grupo.userData.centroEmision = new THREE.Vector3(0, 0, 0);
   grupo.userData.radiosEmision = new THREE.Vector3(1.5, 1.3, 1.5);
   return grupo;
@@ -694,12 +699,12 @@ function crearNaranja(porcentajeManchas, estado) {
   const geometria = arrugarGeometria(new THREE.SphereGeometry(1.55, 64, 40), AMPLITUD_ARRUGAS[estado]);
   const paleta = PALETAS_CASCARA.Naranja[estado];
   const cuerpo = malla(geometria, material(0xffffff, {
-    map: textura, bumpMap: textura, bumpScale: estado === "SOBREMADURA" ? 0.06 : 0.02, roughness: paleta.rugosidad,
+    map: textura, bumpMap: textura, bumpScale: estado === "PODRIDA" ? 0.06 : 0.02, roughness: paleta.rugosidad,
   }));
-  cuerpo.scale.set(1, estado === "SOBREMADURA" ? 0.86 : 0.94, 1);
+  cuerpo.scale.set(1, estado === "PODRIDA" ? 0.86 : 0.94, 1);
   const pezon = malla(new THREE.CylinderGeometry(0.1, 0.14, 0.12, 10), material(estado === "FRESCA" ? 0x4d7c0f : 0x4a3a1a), 0, 1.4, 0);
   grupo.add(cuerpo, pezon);
-  grupo.userData.alturaBase = estado === "SOBREMADURA" ? 1.34 : 1.46;
+  grupo.userData.alturaBase = estado === "PODRIDA" ? 1.34 : 1.46;
   grupo.userData.centroEmision = new THREE.Vector3(0, 0, 0);
   grupo.userData.radiosEmision = new THREE.Vector3(1.55, 1.4, 1.55);
   return grupo;
@@ -719,8 +724,8 @@ function crearBanano(porcentajeManchas, estado) {
   const uv = geometria.attributes.uv;
   const punto = new THREE.Vector3();
   const vertice = new THREE.Vector3();
-  // Un banano sobremaduro está blando: se aplana un poco contra el plato.
-  const aplastado = estado === "SOBREMADURA" ? 0.82 : 1;
+  // Un banano muy pasado está blando: se aplana un poco contra el plato.
+  const aplastado = estado === "PODRIDA" ? 0.82 : 1;
   for (let i = 0; i < posicion.count; i++) {
     const t = uv.getX(i);
     curva.getPointAt(Math.min(t, 1), punto);
@@ -737,11 +742,11 @@ function crearBanano(porcentajeManchas, estado) {
   const textura = crearTexturaCascara("Banano", estado, porcentajeManchas);
   const grupo = new THREE.Group();
   grupo.add(malla(geometria, materialCascara(textura, PALETAS_CASCARA.Banano[estado], estado)));
-  const colorPunta = { FRESCA: 0x4a6b1f, MADURA: 0x3b2a1a, SOBREMADURA: 0x120a05 }[estado];
+  const colorPunta = { FRESCA: 0x4a6b1f, MADURA: 0x3b2a1a, PODRIDA: 0x120a05 }[estado];
   const punta = malla(new THREE.CylinderGeometry(0.1, 0.16, 0.5, 8), material(colorPunta), 2.75, 1.4, -0.1);
   punta.rotation.z = -0.7;
   grupo.add(punta);
-  grupo.userData.alturaBase = estado === "SOBREMADURA" ? 0.52 : 0.62;
+  grupo.userData.alturaBase = estado === "PODRIDA" ? 0.52 : 0.62;
   grupo.userData.centroEmision = new THREE.Vector3(0, 0.45, 0);
   grupo.userData.radiosEmision = new THREE.Vector3(2.3, 0.55, 0.6);
   return grupo;
@@ -813,15 +818,15 @@ function animarLed(tiempo) {
   gemelo.efectoLed = null;
   const estado = gemelo.objetivo.estado;
   const color = COLORES_ESTADO[estado] ?? COLORES_ESTADO.ESPERA;
-  // En SOBREMADURA el LED parpadea como alarma.
-  const intensidad = estado === "SOBREMADURA" ? 0.55 + 0.45 * Math.abs(Math.sin(tiempo * 4)) : 1;
+  // En PODRIDA el LED parpadea como alarma.
+  const intensidad = estado === "PODRIDA" ? 0.55 + 0.45 * Math.abs(Math.sin(tiempo * 4)) : 1;
   aplicarColorLed(color, intensidad);
 }
 
 function animarBuzzer(tiempo) {
   const anillos = gemelo.piezas.anillosBuzzer;
   const efecto = gemelo.efectoBuzzer;
-  const alarmaActiva = gemelo.objetivo.estado === "SOBREMADURA";
+  const alarmaActiva = gemelo.objetivo.estado === "PODRIDA";
   const activo = (efecto && tiempo < efecto.fin) || alarmaActiva;
   anillos.forEach((anillo, i) => {
     if (!activo) {
@@ -1005,10 +1010,11 @@ export function actualizarGemelo({ peso = 0, gas = 0, estado = "ESPERA", fruta =
 
 /**
  * Quita la fruta anterior y deja caer una nueva sobre el plato.
- * `estado` (FRESCA / MADURA / SOBREMADURA) define el aspecto de la cáscara y
+ * `estado` (FRESCA / MADURA / PODRIDA) define el aspecto de la cáscara y
  * `porcentajeManchas` (medido por OpenCV) cuánta superficie se ve manchada.
  */
-export function colocarFruta(tipoFruta, porcentajeManchas = 0, estado = "FRESCA") {
+export function colocarFruta(tipoFruta, porcentajeManchas = 0, estado = "FRESCA", porcentajeMoho = 0) {
+  porcentajeMohoActual = Number(porcentajeMoho) || 0;
   if (gemelo.fruta) {
     gemelo.escena.remove(gemelo.fruta);
     gemelo.fruta.traverse((objeto) => {

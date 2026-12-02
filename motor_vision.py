@@ -25,6 +25,8 @@ import base64
 import cv2
 import numpy as np
 
+from extractor_cnn import TAMANO_EMBEDDING, extraer_embedding
+
 # ---------------------------------------------------------------------------
 # Constantes de configuración (con nombre para poder explicarlas y ajustarlas)
 # ---------------------------------------------------------------------------
@@ -58,11 +60,28 @@ MATIZ_MINIMO_MARRON = 5
 MATIZ_MAXIMO_MARRON = 22  # más allá es amarillo/verde-oliva (cáscara sana)
 SATURACION_MINIMA_MARRON = 50
 BRILLO_MAXIMO_MARRON = 170
-#   - Moho: zonas blanquecinas o gris-azuladas (poco color, brillo medio-alto)
-#     y RUGOSAS que aparecen DENTRO de la fruta (típicas de naranjas podridas).
-#     La rugosidad evita confundir moho con reflejos de luz, que son lisos.
-SATURACION_MAXIMA_MOHO = 45
-BRILLO_MINIMO_MOHO = 120
+#   - Moho: zonas gris, blanco sucio o verde-azuladas DENTRO de la fruta
+#     (típicas de naranjas podridas). Ninguna cáscara sana es gris: la
+#     manzana, el banano y la naranja tienen color (saturación alta).
+#     ¿Cómo no confundirlo con un reflejo de luz? El reflejo es casi blanco
+#     (brillo > 225); el moho es gris (brillo medio). Antes se exigía además
+#     "rugosidad", pero el moho fino de las naranjas es suave y no se contaba:
+#     una naranja con 66 % de moho salía con 23 % de manchas.
+SATURACION_MAXIMA_MOHO = 50
+BRILLO_MINIMO_MOHO = 70
+BRILLO_MAXIMO_MOHO = 225          # más brillante = reflejo de luz o fondo
+MATIZ_MINIMO_MOHO_VERDE = 75      # moho verde-azulado (Penicillium)
+MATIZ_MAXIMO_MOHO_VERDE = 110
+SATURACION_MAXIMA_MOHO_VERDE = 120
+EROSION_BORDE_MOHO = 7            # px: el borde mezcla fruta y fondo blanco y se ve gris
+LAB_A_MAXIMO_MOHO = 2             # el moho es neutro; las pecas cafés tiran a rojo
+AREA_MINIMA_ZONA_MOHO = 0.004     # 0,4 % de la fruta
+PROFUNDIDAD_MINIMA_MOHO_PX = 18   # la sombra es una franja delgada en el borde
+FRACCION_ZONA_SOMBRA = 0.75       # zonas centradas en el 25 % inferior = sombra
+# Segmentación: dentro de la envolvente convexa de la fruta, lo gris que NO
+# es blanco de fondo también es fruta (moho que el umbral de color no vio).
+SATURACION_MAXIMA_RELLENO_GRIS = 60
+BRILLO_MAXIMO_RELLENO_GRIS = 230
 #   - Pudrición profunda (hueco negro): un "núcleo" muy oscuro EN EL INTERIOR
 #     de la fruta y el halo marrón oscuro que lo rodea. Se mide RELATIVO al
 #     brillo típico de la propia fruta (su mediana), así funciona igual con
@@ -222,7 +241,34 @@ def segmentar_fruta(imagen_bgr):
     mascara_fruta = np.zeros_like(mascara_limpia)
     cv2.drawContours(mascara_fruta, contornos_fruta, -1, 255, thickness=cv2.FILLED)
 
+    if contornos_fruta:
+        mascara_fruta, contornos_fruta = recuperar_zonas_grises(
+            mascara_fruta, contornos_fruta, saturacion, brillo, nucleo, area_imagen,
+        )
     return mascara_fruta, contornos_fruta, imagen_hsv, mapa_textura
+
+
+def recuperar_zonas_grises(mascara_fruta, contornos_fruta, saturacion, brillo, nucleo, area_imagen):
+    """
+    Paso 6 de la segmentación: el moho gris-blanco tiene casi el mismo color
+    que el fondo, así que el umbral lo deja FUERA y la fruta queda "mordida"
+    (en una naranja se perdía el 21 % justo donde estaba el moho).
+    Solución: dentro de la envolvente convexa de la fruta (la "liga" que la
+    rodea), los píxeles grises que NO son blanco puro también son fruta.
+    El fondo blanco (brillo ~250) no entra porque supera el límite de 230.
+    """
+    envolvente = np.zeros_like(mascara_fruta)
+    contorno_principal = max(contornos_fruta, key=cv2.contourArea)
+    cv2.drawContours(envolvente, [cv2.convexHull(contorno_principal)], -1, 255, thickness=cv2.FILLED)
+    es_gris = (saturacion < SATURACION_MAXIMA_RELLENO_GRIS) & (brillo < BRILLO_MAXIMO_RELLENO_GRIS)
+    agregado = np.where((envolvente > 0) & es_gris, 255, 0).astype(np.uint8)
+    mascara = cv2.morphologyEx(cv2.bitwise_or(mascara_fruta, agregado), cv2.MORPH_CLOSE, nucleo, iterations=2)
+
+    contornos, _ = cv2.findContours(mascara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contornos = [c for c in contornos if cv2.contourArea(c) >= AREA_MINIMA_CONTORNO * area_imagen]
+    mascara_final = np.zeros_like(mascara)
+    cv2.drawContours(mascara_final, contornos, -1, 255, thickness=cv2.FILLED)
+    return mascara_final, contornos
 
 
 # ---------------------------------------------------------------------------
@@ -306,11 +352,7 @@ def calcular_mascara_manchas(imagen_hsv, mascara_fruta, mapa_textura):
         & (saturacion > SATURACION_MINIMA_MARRON)
         & (brillo < BRILLO_MAXIMO_MARRON)
     )
-    es_moho = (
-        (saturacion < SATURACION_MAXIMA_MOHO)
-        & (brillo >= BRILLO_MINIMO_MOHO)
-        & (mapa_textura > DESVIACION_MINIMA_TEXTURA)
-    )
+    es_moho = calcular_mascara_moho(imagen_hsv, mascara_fruta) > 0
     dentro_de_fruta = mascara_fruta > 0
 
     es_pudricion_profunda = detectar_pudricion_profunda(brillo, mascara_fruta)
@@ -318,6 +360,52 @@ def calcular_mascara_manchas(imagen_hsv, mascara_fruta, mapa_textura):
     es_mancha = es_mancha_oscura | es_mancha_marron | es_moho | es_pudricion_profunda
     mascara_manchas = np.where(es_mancha & dentro_de_fruta, 255, 0)
     return mascara_manchas.astype(np.uint8)
+
+
+def calcular_mascara_moho(imagen_hsv, mascara_fruta):
+    """
+    Píxeles de MOHO dentro de la fruta: gris / blanco sucio, o verde-azulado.
+
+    Tres filtros para no confundirlo con otra cosa (medidos en el dataset):
+      1. Color NEUTRO en Lab (a <= 2): las pecas cafés del banano maduro
+         también son poco saturadas, pero tiran a rojo (a = 3 a 9).
+      2. Se ignora un borde de 7 px: ahí la cáscara se mezcla con el fondo
+         blanco y se ve gris aunque la fruta esté sana.
+      3. Cada zona gris debe ser GRANDE (>= 0,4 % de la fruta), entrar hacia
+         el interior (>= 18 px del borde) y NO estar centrada en el cuarto
+         inferior de la fruta: la sombra que la fruta deja sobre la mesa
+         también es gris, pero siempre queda abajo y pegada al borde.
+    """
+    matiz, saturacion, brillo = cv2.split(imagen_hsv)
+    nucleo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * EROSION_BORDE_MOHO + 1,) * 2)
+    interior = cv2.erode(mascara_fruta, nucleo) > 0
+    brillo_medio = (brillo >= BRILLO_MINIMO_MOHO) & (brillo <= BRILLO_MAXIMO_MOHO)
+    es_gris = saturacion < SATURACION_MAXIMA_MOHO
+    es_verde_azulado = (
+        (matiz >= MATIZ_MINIMO_MOHO_VERDE) & (matiz <= MATIZ_MAXIMO_MOHO_VERDE)
+        & (saturacion < SATURACION_MAXIMA_MOHO_VERDE)
+    )
+    imagen_bgr = cv2.cvtColor(imagen_hsv, cv2.COLOR_HSV2BGR)
+    canal_a = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2LAB)[:, :, 1].astype(np.int16) - 128
+    es_neutro = canal_a <= LAB_A_MAXIMO_MOHO
+    candidato = np.where((es_gris | es_verde_azulado) & es_neutro & brillo_medio & interior, 255, 0).astype(np.uint8)
+
+    # Distancia de cada píxel al borde de la fruta (transformada de distancia).
+    distancia_al_borde = cv2.distanceTransform(mascara_fruta, cv2.DIST_L2, 5)
+    area_minima = AREA_MINIMA_ZONA_MOHO * max(np.count_nonzero(mascara_fruta), 1)
+    _, y_fruta, _, alto_fruta = cv2.boundingRect(mascara_fruta)
+    limite_sombra_y = y_fruta + FRACCION_ZONA_SOMBRA * alto_fruta
+    cantidad, etiquetas, estadisticas, centros = cv2.connectedComponentsWithStats(candidato)
+    mascara_moho = np.zeros_like(candidato)
+    for etiqueta in range(1, cantidad):
+        if estadisticas[etiqueta, cv2.CC_STAT_AREA] < area_minima:
+            continue
+        if centros[etiqueta][1] > limite_sombra_y:
+            continue  # zona centrada abajo: sombra de apoyo
+        zona = etiquetas == etiqueta
+        if distancia_al_borde[zona].max() >= PROFUNDIDAD_MINIMA_MOHO_PX:
+            mascara_moho[zona] = 255
+    return mascara_moho
 
 
 def calcular_porcentaje_manchas(mascara_manchas, mascara_fruta):
@@ -376,6 +464,8 @@ def obtener_nombres_caracteristicas():
     nombres += ["textura_media", "textura_desv", "laplaciano_medio"]
     total_bordes = CELDAS_POR_LADO_BORDES * CELDAS_POR_LADO_BORDES * DIRECCIONES_BORDES
     nombres += [f"bordes_{i}" for i in range(total_bordes)]
+    nombres += ["porcentaje_moho"]
+    nombres += [f"mobilenetv2_{i}" for i in range(TAMANO_EMBEDDING)]
     return nombres
 
 
@@ -540,8 +630,16 @@ def _histograma_de_bordes(recorte_bgr):
 
 
 def extraer_caracteristicas(imagen_bgr, imagen_hsv, mascara_fruta, contornos_fruta,
-                            mascara_manchas, mapa_textura, porcentaje_manchas):
-    """Construye el vector de 223 números que "ve" la red neuronal (bloques A-E)."""
+                            mascara_manchas, mapa_textura, porcentaje_manchas, porcentaje_moho):
+    """
+    Construye el vector de 1504 números que "ve" la red neuronal:
+      - Bloques A-E (223): características explicables de color, forma,
+        textura y bordes calculadas con OpenCV.
+      - % de moho (1).
+      - Bloque F (1280): lo que "ve" MobileNetV2, una CNN preentrenada
+        (transfer learning, ver extractor_cnn.py). Es lo que distingue una
+        manzana roja de una naranja aunque sus colores se parezcan.
+    """
     recorte = recortar_fruta_cuadrada(imagen_bgr, mascara_fruta, contornos_fruta)
     return np.concatenate([
         _caracteristicas_color_general(imagen_hsv, mascara_fruta, contornos_fruta, porcentaje_manchas),
@@ -549,6 +647,8 @@ def extraer_caracteristicas(imagen_bgr, imagen_hsv, mascara_fruta, contornos_fru
         _caracteristicas_forma(contornos_fruta),
         _caracteristicas_textura(imagen_bgr, mascara_fruta, mapa_textura),
         _histograma_de_bordes(recorte),
+        [porcentaje_moho / 100.0],
+        extraer_embedding(recorte),
     ]).astype(np.float32)
 
 
@@ -648,15 +748,18 @@ def analizar_imagen(origen, incluir_imagen_anotada=True):
             "segmentacion_valida": False,
             "fraccion_area_fruta": round(float(fraccion_area), 4),
             "porcentaje_manchas": 0.0,
+            "porcentaje_moho": 0.0,
             "caracteristicas": None,
             "imagen_anotada_base64": "",
         }
 
     mascara_manchas = calcular_mascara_manchas(imagen_hsv, mascara_fruta, mapa_textura)
     porcentaje_manchas = calcular_porcentaje_manchas(mascara_manchas, mascara_fruta)
+    # El moho se reporta APARTE: aunque sea poco, la fruta ya no es comestible.
+    porcentaje_moho = calcular_porcentaje_manchas(calcular_mascara_moho(imagen_hsv, mascara_fruta), mascara_fruta)
     caracteristicas = extraer_caracteristicas(
         imagen_bgr, imagen_hsv, mascara_fruta, contornos_fruta,
-        mascara_manchas, mapa_textura, porcentaje_manchas,
+        mascara_manchas, mapa_textura, porcentaje_manchas, porcentaje_moho,
     )
 
     imagen_anotada = ""
@@ -667,6 +770,7 @@ def analizar_imagen(origen, incluir_imagen_anotada=True):
         "segmentacion_valida": True,
         "fraccion_area_fruta": round(float(fraccion_area), 4),
         "porcentaje_manchas": porcentaje_manchas,
+        "porcentaje_moho": porcentaje_moho,
         "caracteristicas": caracteristicas,
         "imagen_anotada_base64": imagen_anotada,
     }

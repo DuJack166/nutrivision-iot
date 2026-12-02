@@ -15,11 +15,11 @@ canal_mqtt.py - Canal en TIEMPO REAL entre el ESP32 (Wokwi), el servidor y la we
 
 Temas que usa NutriVision (todos empiezan por PREFIJO_MQTT):
     .../telemetria  ESP32 -> todos     peso, gas, voltaje y estado (varias veces/s)
-    .../vision      servidor -> ESP32  fruta y % de manchas (mensaje RETENIDO:
+    .../vision      servidor -> ESP32  fruta, % de manchas y % de moho (mensaje RETENIDO:
                                        el broker lo guarda y se lo entrega al
                                        ESP32 apenas se conecta)
     .../comandos    web/servidor -> ESP32  tara, buzzer, probar_led, reiniciar_alerta
-    .../alertas     ESP32 -> servidor  evento SOBREMADURA (el bot lo envía a Telegram)
+    .../alertas     ESP32 -> servidor  evento PODRIDA (el bot lo envía a Telegram)
     .../presencia   ESP32 -> todos     "online"/"offline" (RETENIDO). Si el ESP32
                                        se cae, el broker publica "offline" por él
                                        (mensaje de "última voluntad", LWT).
@@ -158,11 +158,12 @@ def iniciar_canal_mqtt(al_recibir_telemetria, al_recibir_alerta, al_cambiar_pres
         print(f"[MQTT] No se pudo iniciar el canal ({error!r}). Se usará solo HTTP.")
 
 
-def publicar_vision(fruta, porcentaje_manchas, version):
+def publicar_vision(fruta, porcentaje_manchas, porcentaje_moho, version):
     """Envía al ESP32 la fruta reconocida. RETENIDO: si el ESP32 se conecta
     después, el broker se lo entrega igual."""
     _publicar(TEMA_VISION, {
-        "fruta": fruta, "porcentaje_manchas": round(float(porcentaje_manchas), 1), "version": version,
+        "fruta": fruta, "porcentaje_manchas": round(float(porcentaje_manchas), 1),
+        "porcentaje_moho": round(float(porcentaje_moho), 1), "version": version,
         "marca_tiempo": round(time.time(), 2),
     }, retener=True)
 
