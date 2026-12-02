@@ -4,6 +4,10 @@
  * Responsabilidades:
  *   - Consultar /api/estado cada segundo y repartir los datos al gemelo 3D,
  *     a las gráficas y a los paneles.
+ *   - TIEMPO REAL: conectarse al broker MQTT (el mismo del ESP32) y pintar
+ *     la telemetría de Wokwi apenas llega (~0,2 s), sin esperar al servidor.
+ *     Los comandos remotos también se publican directo al ESP32 por MQTT.
+ *   - Mostrar el estado del bot de Telegram y enviar reportes manuales.
  *   - Cambiar de modo (Wokwi / Laboratorio).
  *   - Colocar frutas del dataset, subir fotos o capturar con la cámara web.
  *   - Enviar comandos remotos al ESP32.
@@ -11,9 +15,12 @@
  */
 
 import { iniciarGemelo, actualizarGemelo, colocarFruta, animarComando } from "./gemelo3d.js";
-import { crearGraficas, actualizarGraficas } from "./graficas.js";
+import { crearGraficas, actualizarGraficas, agregarPuntoEnVivo } from "./graficas.js";
 
 const INTERVALO_CONSULTA_MS = 1000;
+// Si llegó telemetría MQTT hace menos de 2 s, la consulta al servidor no
+// pisa las lecturas (el dato MQTT es más reciente).
+const VIGENCIA_TELEMETRIA_MQTT_MS = 2000;
 
 // Buzzer: UN solo pulso corto por evento, con la misma frecuencia y duración
 // que el firmware del ESP32. Ningún sonido pasa de 0,25 s.
@@ -35,6 +42,8 @@ const estadoInterfaz = {
   flujoCamara: null,
   consultando: false,
   estadoAnterior: null,    // para detectar cambios de estado y sonar el buzzer
+  frutaActual: "—",        // fruta del último análisis (para el gemelo en vivo)
+  mqtt: { cliente: null, config: null, conectado: false, ultimaTelemetriaMs: 0 },
 };
 
 // ---------------------------------------------------------------------------
@@ -197,41 +206,34 @@ async function consultarEstado() {
 function pintarEstado(estado) {
   if (estado.modo !== estadoInterfaz.modo) pintarModo(estado.modo);
 
-  // Píldora de conexión Wokwi.
+  // Píldora de conexión Wokwi (con el canal: MQTT en tiempo real o HTTP).
   const conectado = estado.conexion_wokwi === "CONECTADO";
   const pildora = $("#pildora-wokwi");
   pildora.classList.toggle("conectado", conectado);
   pildora.classList.toggle("desconectado", !conectado);
   pildora.querySelector(".texto").textContent = `Wokwi ${estado.conexion_wokwi}`;
+  pildora.title = conectado ? `ESP32 conectado por ${estado.canal_esp32}` : "ESP32 de Wokwi desconectado";
 
-  // Lecturas.
-  const lectura = estado.lectura_actual;
-  const diagnostico = estado.estado_diagnosticado;
-  $("#lectura-peso").textContent = lectura.peso_gramos.toFixed(1);
-  $("#lectura-gas").textContent = lectura.gas_adc;
-  $("#lectura-voltaje").textContent = Number(lectura.voltaje_adc).toFixed(3);
-  const etiquetaEstado = $("#lectura-estado");
-  etiquetaEstado.textContent = diagnostico;
-  etiquetaEstado.className = `etiqueta-estado ${claseEstado(diagnostico)}`;
+  const analisis = estado.ultimo_analisis;
+  estadoInterfaz.frutaActual = analisis ? analisis.fruta_predicha : "—";
+
+  // Si la telemetría MQTT está llegando, ella ya pintó lecturas, gemelo y
+  // gráficas (es más reciente que este dato del servidor).
+  const enVivoPorMqtt = estado.modo === "WOKWI" && telemetriaMqttVigente();
+  if (!enVivoPorMqtt) {
+    pintarLecturas(estado.lectura_actual, estado.estado_diagnosticado);
+    actualizarGraficas(estado.historial);
+  }
 
   const avisoModo = estado.modo === "WOKWI"
-    ? (conectado ? `ESP32 sincronizado hace ${estado.segundos_desde_ultima_sincronizacion} s` : "Esperando sincronización del ESP32…")
+    ? (conectado
+      ? (enVivoPorMqtt ? "ESP32 en tiempo real por MQTT ⚡" : `ESP32 sincronizado hace ${estado.segundos_desde_ultima_sincronizacion} s (${estado.canal_esp32 || "HTTP"})`)
+      : "Esperando al ESP32… inicia la simulación en Wokwi")
     : "Laboratorio virtual · peso y gas simulados";
   $("#aviso-modo").textContent = avisoModo;
 
-  // Gemelo 3D.
-  const analisis = estado.ultimo_analisis;
-  actualizarGemelo({
-    peso: lectura.peso_gramos,
-    gas: lectura.gas_adc,
-    estado: diagnostico,
-    fruta: analisis ? analisis.fruta_predicha : "—",
-  });
-
-  // Gráficas.
-  actualizarGraficas(estado.historial);
-
-  sonarSiCambioEstado(estado.modo, diagnostico);
+  sonarSiCambioEstado(estado.modo, estado.estado_diagnosticado);
+  pintarTelegram(estado.telegram);
 
   // Panel del ESP32: solo se muestra lo que reporta el ESP32 si está
   // CONECTADO; un dato de hace minutos confundiría al usuario.
@@ -255,6 +257,149 @@ function pintarEstado(estado) {
   if (analisis) {
     const esNuevo = analisis.version !== estadoInterfaz.versionAnalisis;
     pintarAnalisis(analisis, esNuevo);
+  }
+}
+
+/** Lecturas flotantes + gemelo 3D (las usan el servidor y la telemetría MQTT). */
+function pintarLecturas(lectura, diagnostico) {
+  $("#lectura-peso").textContent = Number(lectura.peso_gramos).toFixed(1);
+  $("#lectura-gas").textContent = lectura.gas_adc;
+  $("#lectura-voltaje").textContent = Number(lectura.voltaje_adc).toFixed(3);
+  const etiquetaEstado = $("#lectura-estado");
+  etiquetaEstado.textContent = diagnostico;
+  etiquetaEstado.className = `etiqueta-estado ${claseEstado(diagnostico)}`;
+  actualizarGemelo({
+    peso: lectura.peso_gramos,
+    gas: lectura.gas_adc,
+    estado: diagnostico,
+    fruta: estadoInterfaz.frutaActual,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Tiempo real con MQTT (navegador <-> broker <-> ESP32)
+// ---------------------------------------------------------------------------
+function telemetriaMqttVigente() {
+  return performance.now() - estadoInterfaz.mqtt.ultimaTelemetriaMs < VIGENCIA_TELEMETRIA_MQTT_MS;
+}
+
+function pintarPildoraTiempoReal() {
+  const pildora = $("#pildora-tiempo-real");
+  const { conectado } = estadoInterfaz.mqtt;
+  pildora.classList.toggle("conectado", conectado);
+  pildora.classList.toggle("desconectado", !conectado);
+  pildora.querySelector(".texto").textContent = conectado ? "MQTT ⚡" : "MQTT ✕";
+}
+
+/** Destello corto de la píldora: "llegó un dato ahora mismo". */
+function latidoTiempoReal() {
+  const pildora = $("#pildora-tiempo-real");
+  pildora.classList.add("latido");
+  setTimeout(() => pildora.classList.remove("latido"), 80);
+}
+
+/** Un mensaje de telemetría del ESP32: se pinta al instante (sin servidor). */
+function recibirTelemetria(datos) {
+  if (estadoInterfaz.modo !== "WOKWI") return;
+  estadoInterfaz.mqtt.ultimaTelemetriaMs = performance.now();
+  latidoTiempoReal();
+  // El ESP32 calcula el estado con las MISMAS reglas que el servidor.
+  pintarLecturas(datos, datos.estado_esp32 || "ESPERA");
+  agregarPuntoEnVivo(datos);
+}
+
+async function conectarTiempoReal() {
+  pintarPildoraTiempoReal();
+  if (!window.mqtt) return;
+  try {
+    const { mqtt: config } = await pedirJSON("/api/config");
+    if (!config.activo) return;
+    estadoInterfaz.mqtt.config = config;
+    const cliente = window.mqtt.connect(config.url_websocket, {
+      clientId: `nutrivision-web-${Math.random().toString(16).slice(2, 10)}`,
+      reconnectPeriod: 2000,
+      connectTimeout: 6000,
+      clean: true,
+    });
+    estadoInterfaz.mqtt.cliente = cliente;
+    cliente.on("connect", () => {
+      estadoInterfaz.mqtt.conectado = true;
+      cliente.subscribe([config.tema_telemetria, config.tema_presencia]);
+      pintarPildoraTiempoReal();
+    });
+    const alPerderConexion = () => { estadoInterfaz.mqtt.conectado = false; pintarPildoraTiempoReal(); };
+    cliente.on("close", alPerderConexion);
+    cliente.on("offline", alPerderConexion);
+    cliente.on("message", (tema, contenido) => {
+      const texto = contenido.toString();
+      if (tema === config.tema_presencia) {
+        if (texto === "online" && estadoInterfaz.modo !== "WOKWI") mostrarAviso("ESP32 de Wokwi en línea ⚡");
+        return;
+      }
+      try { recibirTelemetria(JSON.parse(texto)); } catch { /* mensaje ajeno: se ignora */ }
+    });
+  } catch {
+    pintarPildoraTiempoReal();
+  }
+}
+
+/** Publica el comando directo al ESP32 (llega en ~0,1-0,3 s). */
+function publicarComandoMqtt(comando) {
+  const { cliente, conectado, config } = estadoInterfaz.mqtt;
+  if (!cliente || !conectado || estadoInterfaz.modo !== "WOKWI") return false;
+  cliente.publish(config.tema_comandos, JSON.stringify({ comando, marca_tiempo: Date.now() / 1000 }), { qos: 1 });
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Bot de Telegram
+// ---------------------------------------------------------------------------
+function pintarTelegram(telegram) {
+  if (!telegram) return;
+  const punto = $("#telegram-punto");
+  punto.classList.toggle("activo", telegram.configurado && telegram.escuchando);
+  punto.classList.toggle("error", !telegram.configurado);
+  $("#telegram-nombre").textContent = telegram.usuario_bot ? `@${telegram.usuario_bot}` : "Bot de Telegram";
+  if (!telegram.configurado) {
+    $("#telegram-detalle").textContent = "Sin configurar: falta TELEGRAM_TOKEN / TELEGRAM_CHAT_ID en .env";
+    return;
+  }
+  const partes = [
+    telegram.escuchando ? "activo" : "conectando…",
+    `avisos: ${telegram.modo_notificacion}`,
+    `${telegram.mensajes_enviados} enviados`,
+  ];
+  if (telegram.recordatorios_pendientes) partes.push(`${telegram.recordatorios_pendientes} recordatorio(s)`);
+  if (telegram.ultimo_envio) partes.push(`último ${telegram.ultimo_envio}`);
+  $("#telegram-detalle").textContent = partes.join(" · ");
+}
+
+const CLAVE_REPORTE_GUARDADA = "nutrivision_clave_reporte";
+
+async function enviarReporteTelegram(boton) {
+  boton.disabled = true;
+  const textoOriginal = boton.textContent;
+  boton.textContent = "Enviando…";
+  const intentar = (clave) => pedirJSON("/api/telegram/reporte", {
+    method: "POST", headers: clave ? { "X-Report-Key": clave } : {},
+  });
+  try {
+    try {
+      await intentar(sessionStorage.getItem(CLAVE_REPORTE_GUARDADA));
+    } catch (error) {
+      // En Render el envío manual está protegido con TELEGRAM_REPORT_KEY.
+      if (!error.message.includes("Clave")) throw error;
+      const clave = window.prompt("Clave de reportes de Telegram (TELEGRAM_REPORT_KEY)");
+      if (!clave) return;
+      await intentar(clave);
+      sessionStorage.setItem(CLAVE_REPORTE_GUARDADA, clave);
+    }
+    mostrarAviso("Reporte enviado a Telegram ✈️");
+  } catch (error) {
+    mostrarAviso(error.message, "error");
+  } finally {
+    boton.disabled = false;
+    boton.textContent = textoOriginal;
   }
 }
 
@@ -387,20 +532,29 @@ function configurarAcciones() {
     analizarFoto({ imagen_base64: lienzo.toDataURL("image/jpeg", 0.9) });
   });
 
+  $("#boton-telegram").addEventListener("click", (evento) => enviarReporteTelegram(evento.currentTarget));
+
   // Comandos remotos.
   $$(".boton-control").forEach((boton) => {
     boton.addEventListener("click", async () => {
       const comando = boton.dataset.comando;
       try {
-        const respuesta = await pedirJSON("/api/comando", { method: "POST", body: JSON.stringify({ comando }) });
+        // Camino rápido: la página publica el comando directo al ESP32 por
+        // MQTT y avisa al servidor (para que registre la tara, etc.).
+        const entregadoPorMqtt = publicarComandoMqtt(comando);
+        const respuesta = await pedirJSON("/api/comando", {
+          method: "POST", body: JSON.stringify({ comando, entregado_por_mqtt: entregadoPorMqtt }),
+        });
         animarComando(comando);
         if (comando === "buzzer") sonarBuzzer("PRUEBA");
         boton.classList.add("enviado");
         setTimeout(() => boton.classList.remove("enviado"), 800);
         if (estadoInterfaz.modo !== "WOKWI") {
           mostrarAviso(`${respuesta.descripcion}: aplicado en el laboratorio virtual`);
+        } else if (respuesta.canal === "MQTT") {
+          mostrarAviso(`${respuesta.descripcion}: entregado al ESP32 al instante ⚡`);
         } else if (respuesta.esp32_conectado) {
-          mostrarAviso(`${respuesta.descripcion}: enviado al ESP32`);
+          mostrarAviso(`${respuesta.descripcion}: enviado al ESP32 (HTTP, próxima sincronización)`);
         } else {
           mostrarAviso(`${respuesta.descripcion}: en cola, pero el ESP32 está desconectado (caduca en 10 s)`, "error");
         }
@@ -497,8 +651,9 @@ function pintarMetricas(metricas) {
     kpi("Exactitud de fruta", porcentaje(metricas.exactitud, 2), `${totalPrueba} fotos no vistas · ${errores} errores`),
     kpi("Exactitud de estado", porcentaje(estado.exactitud_solo_vision, 2), "solo % de manchas (cámara)"),
     kpi("Estado con gas", porcentaje(estado.exactitud_fusion_gas, 2), "manchas + gas simulado"),
-    kpi("Fotos de entrenamiento", metricas.datos.fotos_entrenamiento, "hasta 400 por carpeta de train"),
-    kpi("Arquitectura MLP", `${metricas.arquitectura.entradas}·${metricas.arquitectura.capas_ocultas.join("·")}·${metricas.arquitectura.salidas}`, `ReLU · ${metricas.arquitectura.epocas} épocas`),
+    kpi("Ejemplos de entrenamiento", metricas.datos.fotos_entrenamiento, "800 fotos por carpeta + 1 copia aumentada"),
+    kpi("Arquitectura MLP", `${metricas.arquitectura.entradas}·${metricas.arquitectura.capas_ocultas.join("·")}·${metricas.arquitectura.salidas}`,
+      `${metricas.arquitectura.redes_en_comite ?? 1} redes en comité · ReLU · ~${metricas.arquitectura.epocas} épocas`),
     kpi("Fruta en SOBREMADURA", porcentaje(metricas.exactitud_por_estado.SOBREMADURA), "el caso más difícil"),
   ].join("");
 
@@ -515,8 +670,9 @@ function pintarMetricas(metricas) {
 
   const excluidas = (metricas.datos.fotos_train_excluidas_por_fuga ?? 0) + (metricas.datos.fotos_train_excluidas_por_gemela_visual ?? 0);
   $("#lista-conclusiones").innerHTML = [
-    `La red neuronal liviana (MLP de ${metricas.arquitectura.capas_ocultas.join(" y ")} neuronas) reconoce la fruta con <strong>${porcentaje(metricas.exactitud, 2)}</strong> de exactitud en ${totalPrueba} fotos que nunca vio (15 por fruta y estado), usando ${metricas.arquitectura.entradas} características interpretables de color y forma.`,
-    `Los errores de fruta se concentran en las SOBREMADURAS (${porcentaje(metricas.exactitud_por_estado.SOBREMADURA)} frente a ${porcentaje(metricas.exactitud_por_estado.FRESCA)} en frescas): la pudrición vuelve marrón y opaca cualquier cáscara, y una naranja podrida se parece a una manzana podrida en color y forma.`,
+    `El comité de ${metricas.arquitectura.redes_en_comite ?? 1} redes neuronales livianas (MLP de ${metricas.arquitectura.capas_ocultas.join(" y ")} neuronas) reconoce la fruta con <strong>${porcentaje(metricas.exactitud, 2)}</strong> de exactitud en ${totalPrueba} fotos que nunca vio (15 por fruta y estado), usando ${metricas.arquitectura.entradas} características de color, forma, textura y bordes.`,
+    "Mejora del entrenamiento (v2): la versión anterior (44 características, 1 red) lograba 90,4 % y confundía naranjas podridas con bananos. Se agregaron el color de la cáscara SANA, la forma (circularidad, excentricidad), la textura y un histograma de bordes (HOG), más aumento de datos con otra luz y balance de blancos. Resultado: <strong>cero</strong> naranjas o manzanas confundidas con banano.",
+    `Los errores de fruta se concentran en las SOBREMADURAS (${porcentaje(metricas.exactitud_por_estado.SOBREMADURA)} frente a ${porcentaje(metricas.exactitud_por_estado.FRESCA)} en frescas): la pudrición vuelve marrón y opaca cualquier cáscara, y una naranja podrida se parece a una manzana podrida en color y forma (ambas son redondas).`,
     `Hallazgo clave: Kaggle separó train y test <strong>después</strong> del aumento de datos y además repite fotos con otro nombre. Se excluyeron ${excluidas} fotos de train (variantes y gemelas visuales de las fotos de prueba) para que la evaluación sea honesta.`,
     `El estado sale de reglas de umbral sobre el % de manchas, no de la red: acierta <strong>${porcentaje(estado.exactitud_solo_vision, 2)}</strong>. Ojo: las fotos de prueba se eligieron con rangos de manchas que dejan margen frente a esos mismos umbrales, así que esta cifra mide la coherencia del sistema, no una validación independiente. Los errores de estado vienen de frutas mal reconocidas (cambian el umbral que se aplica).`,
     "El banano tiene su propio límite de manchas (52 % en vez de 35 %): su cáscara se llena de pecas al madurar y en el dataset los bananos podridos más leves ya tienen 20-48 % de manchas.",
@@ -598,6 +754,7 @@ async function iniciar() {
   } catch (error) {
     mostrarAviso(`No se pudo cargar el dataset: ${error.message}`, "error");
   }
+  conectarTiempoReal();
   await consultarEstado();
   setInterval(consultarEstado, INTERVALO_CONSULTA_MS);
 }

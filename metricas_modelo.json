@@ -1,51 +1,61 @@
 {
-  "fecha_entrenamiento": "2026-11-30T22:46:54",
-  "modelo": "MLPClassifier (scikit-learn)",
+  "fecha_entrenamiento": "2026-12-02T13:28:41",
+  "modelo": "Comité de 5 MLPClassifier (scikit-learn, voto suave)",
   "arquitectura": {
-    "entradas": 44,
+    "entradas": 223,
     "capas_ocultas": [
-      64,
-      32
+      128,
+      64
     ],
     "salidas": 3,
     "activacion": "relu",
-    "epocas": 45
+    "epocas": 33,
+    "epocas_por_red": [
+      38,
+      46,
+      22,
+      29,
+      32
+    ],
+    "redes_en_comite": 5,
+    "regularizacion_alpha": 1.0,
+    "aumento_de_datos": "1 copia por foto (brillo, balance de blancos, desenfoque, giro)"
   },
   "datos": {
     "ruta_entrenamiento": "dataset_crudo/dataset/train",
     "ruta_prueba": "static/dataset (15 por fruta y estado; test de Kaggle, completado con train solo donde test no alcanzó)",
-    "fotos_entrenamiento": 2400,
+    "fotos_entrenamiento": 9564,
     "fotos_prueba": 135,
-    "fotos_descartadas_entrenamiento": 45,
+    "fotos_descartadas_entrenamiento": 99,
     "fotos_train_excluidas_por_fuga": 893,
     "fotos_train_excluidas_por_gemela_visual": 168,
     "nota_fuga": "Kaggle separó train/test después del aumento de datos; se excluyeron de train todas las variantes de las 135 fotos de prueba y las fotos visualmente idénticas con otro nombre."
   },
-  "exactitud": 0.9037,
+  "exactitud": 0.9407,
   "por_fruta": {
     "Manzana": {
-      "precision": 0.8723,
-      "recall": 0.9111,
-      "f1": 0.8913,
+      "precision": 0.8936,
+      "recall": 0.9333,
+      "f1": 0.913,
       "soporte": 45
     },
     "Banano": {
-      "precision": 0.8824,
+      "precision": 1.0,
       "recall": 1.0,
-      "f1": 0.9375,
+      "f1": 1.0,
       "soporte": 45
     },
     "Naranja": {
-      "precision": 0.973,
-      "recall": 0.8,
-      "f1": 0.878,
+      "precision": 0.9302,
+      "recall": 0.8889,
+      "f1": 0.9091,
       "soporte": 45
     }
   },
   "exactitud_por_estado": {
     "FRESCA": 0.9778,
-    "MADURA": 0.9556,
-    "SOBREMADURA": 0.7778
+    "MADURA": 0.9778,
+    "SOBREMADURA": 0.8667
   },
   "matriz_confusion": {
     "etiquetas": [
@@ -55,9 +65,9 @@
     ],
     "valores": [
       [
-        41,
-        3,
-        1
+        42,
+        0,
+        3
       ],
       [
         0,
@@ -65,22 +75,17 @@
         0
       ],
       [
-        6,
-        3,
-        36
+        5,
+        0,
+        40
       ]
     ]
   },
   "errores": [
     {
       "fruta_real": "Manzana",
-      "fruta_predicha": "Banano",
+      "fruta_predicha": "Naranja",
       "estado_real": "FRESCA"
-    },
-    {
-      "fruta_real": "Manzana",
-      "fruta_predicha": "Banano",
-      "estado_real": "SOBREMADURA"
     },
     {
       "fruta_real": "Manzana",
@@ -89,7 +94,7 @@
     },
     {
       "fruta_real": "Manzana",
-      "fruta_predicha": "Banano",
+      "fruta_predicha": "Naranja",
       "estado_real": "SOBREMADURA"
     },
     {
@@ -100,11 +105,6 @@
     {
       "fruta_real": "Naranja",
       "fruta_predicha": "Manzana",
-      "estado_real": "MADURA"
-    },
-    {
-      "fruta_real": "Naranja",
-      "fruta_predicha": "Manzana",
       "estado_real": "SOBREMADURA"
     },
     {
@@ -119,31 +119,16 @@
     },
     {
       "fruta_real": "Naranja",
-      "fruta_predicha": "Banano",
-      "estado_real": "SOBREMADURA"
-    },
-    {
-      "fruta_real": "Naranja",
-      "fruta_predicha": "Banano",
-      "estado_real": "SOBREMADURA"
-    },
-    {
-      "fruta_real": "Naranja",
       "fruta_predicha": "Manzana",
-      "estado_real": "SOBREMADURA"
-    },
-    {
-      "fruta_real": "Naranja",
-      "fruta_predicha": "Banano",
       "estado_real": "SOBREMADURA"
     }
   ],
   "estado": {
-    "exactitud_solo_vision": 0.9926,
+    "exactitud_solo_vision": 1.0,
     "exactitud_fusion_gas": 1.0,
     "exactitud_solo_vision_por_fruta_predicha": {
       "Manzana": 1.0,
-      "Banano": 0.9804,
+      "Banano": 1.0,
       "Naranja": 1.0
     },
     "matriz_solo_vision": {
@@ -165,18 +150,11 @@
         ],
         [
           0,
-          1,
-          44
+          0,
+          45
         ]
       ]
     },
-    "errores": [
-      {
-        "fruta_real": "Naranja",
-        "estado_real": "SOBREMADURA",
-        "estado_solo_vision": "MADURA",
-        "porcentaje_manchas": 50.94
-      }
-    ]
+    "errores": []
   }
 }

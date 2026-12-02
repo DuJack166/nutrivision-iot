@@ -52,7 +52,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -.01em; }
 .cabecera {
   position: sticky; top: 0; z-index: 20;
   display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 24px;
-  padding: 14px 28px;
+  padding: 14px 20px;
   background: rgba(13,16,20,.82);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--borde);
@@ -66,17 +66,17 @@ h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -.01em; }
 .pestanas { display: flex; gap: 4px; justify-self: center; }
 .pestana {
   background: none; border: 0; color: var(--texto-suave); font: inherit; font-weight: 500;
-  padding: 8px 12px; border-radius: var(--radio-pequeno); cursor: pointer; white-space: nowrap;
+  padding: 8px 10px; border-radius: var(--radio-pequeno); cursor: pointer; white-space: nowrap;
   transition: color .15s, background-color .15s;
 }
 .pestana:hover { color: var(--texto); background: var(--superficie); }
 .pestana.activa { color: var(--texto); background: var(--superficie-2); box-shadow: inset 0 -2px 0 var(--acento); }
 
-.cabecera-derecha { display: flex; align-items: center; gap: 12px; }
+.cabecera-derecha { display: flex; align-items: center; gap: 8px; }
 .selector-modo { display: flex; background: var(--superficie); border: 1px solid var(--borde); border-radius: 10px; padding: 3px; }
 .selector-modo button {
   border: 0; background: none; color: var(--texto-suave); font: inherit; font-size: 12.5px; font-weight: 500;
-  padding: 7px 11px; border-radius: 7px; cursor: pointer; white-space: nowrap; transition: background-color .15s, color .15s;
+  padding: 7px 9px; border-radius: 7px; cursor: pointer; white-space: nowrap; transition: background-color .15s, color .15s;
 }
 .selector-modo button:hover { color: var(--texto); }
 .selector-modo button.activo { background: var(--superficie-2); color: var(--texto); box-shadow: 0 0 0 1px var(--borde-fuerte); }
@@ -86,7 +86,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -.01em; }
 .pildora-wokwi {
   display: flex; align-items: center; gap: 8px;
   font-family: var(--fuente-mono); font-size: 11.5px; font-weight: 600; letter-spacing: .04em;
-  padding: 7px 12px; border-radius: 999px; border: 1px solid var(--borde); white-space: nowrap;
+  padding: 7px 10px; border-radius: 999px; border: 1px solid var(--borde); white-space: nowrap;
 }
 .boton-audio {
   display: flex; align-items: center; gap: 6px; font: inherit; font-size: 12.5px; font-weight: 500;
@@ -348,3 +348,23 @@ figcaption { font-size: 12px; color: var(--texto-tenue); margin-top: 6px; displa
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
 .matriz + .subtitulo { margin-top: 18px; }
+
+/* ---------------- Bot de Telegram (tarjeta de control) ---------------- */
+.bloque-telegram {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin-top: 14px; padding: 10px 12px; border-radius: 10px;
+  background: var(--superficie-2); border: 1px solid var(--borde);
+}
+.telegram-cabecera { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.telegram-cabecera svg { width: 22px; height: 22px; color: #38bdf8; flex: none; }
+.telegram-cabecera strong { display: block; font-size: 13px; }
+.telegram-cabecera small { display: block; font-size: 11px; color: var(--texto-tenue); }
+.telegram-punto { width: 8px; height: 8px; border-radius: 50%; background: var(--texto-tenue); flex: none; }
+.telegram-punto.activo { background: var(--fresca); box-shadow: 0 0 0 3px rgba(52,211,153,.18); }
+.telegram-punto.error { background: var(--sobremadura); }
+
+/* Píldora de tiempo real: destello cada vez que llega un dato por MQTT */
+#pildora-tiempo-real.conectado { color: #38bdf8; border-color: rgba(56,189,248,.35); background: rgba(56,189,248,.08); }
+#pildora-tiempo-real.latido .punto { animation: none; transform: scale(1.6); transition: transform .05s; }
+#pildora-tiempo-real .punto { transition: transform .35s ease-out; }
+.boton-audio .texto-audio { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }

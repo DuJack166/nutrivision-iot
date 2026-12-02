@@ -13,3 +13,11 @@ __pycache__/
 
 # Documentos de entrega de la universidad (privados)
 docs/
+
+# Secretos (token de Telegram). Se sube solo la plantilla .env.example
+.env
+.env.*
+!.env.example
+
+# Copia descomprimida del zip del compañero (ya integrada al proyecto)
+nutrivision-iot-main-copia/

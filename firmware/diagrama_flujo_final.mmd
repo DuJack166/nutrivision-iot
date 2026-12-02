@@ -1,4 +1,4 @@
-%% Diagrama de flujo final - NutriVision IoT (firmware nutrivision_wokwi.ino)
+%% Diagrama de flujo final - NutriVision IoT (firmware nutrivision_wokwi.ino, versión MQTT)
 %% Importar en Draw.io: Organizar > Insertar > Avanzado > Mermaid
 flowchart TD
     INICIO([Encender ESP32]) --> SETUP
@@ -6,26 +6,34 @@ flowchart TD
     subgraph SETUP["setup()"]
         S1[Serial 115200 baudios] --> S2[pinMode: LED RGB 25/26/27, buzzer 23, MQ-135 34]
         S2 --> S3[ADC 12 bits + atenuación 11 dB en GPIO34 ADC1]
-        S3 --> S4[OLED SSD1306 0x3C en SDA 21 / SCL 22, setTextWrap false]
+        S3 --> S4[OLED SSD1306 0x3C en SDA 21 / SCL 22]
         S4 --> S5[HX711 en DT 19 / SCK 18, escala 0.42, tare 10 muestras]
-        S5 --> S6[Conectar Wi-Fi Wokwi-GUEST, máx. 10 s]
-        S6 --> S7{¿URL del servidor configurada?}
-        S7 -- Sí --> S8[Modo IoT: sincronización HTTP REST]
-        S7 -- No --> S9[Modo respaldo: visión por monitor serial]
+        S5 --> S6[Conectar Wi-Fi Wokwi-GUEST canal 6, máx. 10 s]
+        S6 --> S7[Configurar MQTT: broker.hivemq.com:1883,<br/>keepalive 10 s, buffer 512 B]
+        S7 --> S8[Conectar al broker con última voluntad<br/>presencia = offline]
     end
 
     SETUP --> LOOP
 
     subgraph LOOP["loop() modular y no bloqueante con millis()"]
         L1[leerComandosSerial: 1 Manzana, 2 Banano, 3 Naranja o JSON] --> L2
-        L2{¿Pasaron 500 ms?} -- Sí --> L3[leerSensores: peso promedio de 5 muestras + gas ADC y voltaje]
-        L2 -- No --> L4
-        L3 --> L4
-        L4{¿Pasaron 2000 ms, o 800 ms con cambio de peso > 5 g o gas > 80, y hay Wi-Fi?} -- Sí --> L5[noTone + POST /api/esp32/sincronizar<br/>envía peso_gramos, gas_adc, voltaje_adc,<br/>estado_esp32, alerta_enviada]
-        L4 -- No --> L8
-        L5 --> L6[Recibe fruta, porcentaje_manchas y comandos]
-        L6 --> L7[Ejecuta comandos remotos:<br/>tara, buzzer, probar_led, reiniciar_alerta]
-        L7 --> L8
+        L2{¿Pasaron 100 ms?} -- Sí --> L3[leerSensores: si HX711 listo, 1 muestra<br/>+ media móvil de 5; gas ADC y voltaje]
+        L2 -- No --> M1
+        L3 --> M1
+        M1{¿MQTT conectado?} -- Sí --> M2[clienteMqtt.loop: recibe mensajes]
+        M1 -- No --> M3{¿Pasaron 3 s desde el último intento?}
+        M3 -- Sí --> M4[Conectar: publica presencia = online retenido,<br/>suscribe /vision y /comandos]
+        M3 -- No --> H1
+        M4 --> H1
+        M2 --> R1{¿Llegó mensaje?}
+        R1 -- /vision con versión nueva --> R2[Aplicar fruta y % de manchas]
+        R1 -- /comandos --> R3[Ejecutar: tara, buzzer, probar_led, reiniciar_alerta]
+        R1 -- No --> H1
+        R2 --> H1
+        R3 --> H1
+        H1{¿MQTT caído y pasaron 2 s?} -- Sí --> H2[Respaldo HTTP: noTone + POST /api/esp32/sincronizar<br/>recibe fruta, manchas y comandos]
+        H1 -- No --> L8
+        H2 --> L8
         L8[calcularNutrientesYEstado:<br/>kcal y azúcar = peso/100 × valor por 100 g] --> D1
     end
 
@@ -37,13 +45,16 @@ flowchart TD
     D3 -- No --> SOBRE[Estado SOBREMADURA<br/>LED rojo, 1 pitido 2000 Hz / 250 ms, solo al entrar]
 
     SOBRE --> D4{¿alertaEnviada?}
-    D4 -- No --> ALERTA[Alerta por Telegram + respaldo serial<br/>alertaEnviada = true]
-    D4 -- Sí --> ACT
+    D4 -- No --> ALERTA[Alerta: serial + publicar /alertas<br/>el bot del servidor la envía a Telegram<br/>alertaEnviada = true]
+    D4 -- Sí --> PUB
 
-    ESPERA --> ACT
-    FRESCA --> ACT
-    MADURA --> ACT
-    ALERTA --> ACT
+    ESPERA --> PUB
+    FRESCA --> PUB
+    MADURA --> PUB
+    ALERTA --> PUB
 
-    ACT[controlarActuadores: LED RGB y buzzer sin bloquear] --> OLED[actualizarPantallaOLED:<br/>fruta, peso, gas, manchas, kcal, azúcar, estado]
+    PUB{¿Cambio de peso > 1 g, gas > 15 ADC o estado<br/>y ≥ 150 ms, o ya pasó 1 s?} -- Sí --> PUB2[publicarTelemetriaMqtt: /telemetria<br/>peso, gas, voltaje, estado, fruta]
+    PUB -- No --> ACT
+    PUB2 --> ACT
+    ACT[controlarActuadores: LED RGB y buzzer sin bloquear] --> OLED[actualizarPantallaOLED cada 250 ms:<br/>fruta, peso, gas, manchas, kcal, azúcar, estado, MQTT/HTTP]
     OLED --> L1

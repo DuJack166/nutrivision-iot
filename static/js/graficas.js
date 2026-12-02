@@ -93,6 +93,36 @@ function formatearHora(marcaTiempo) {
   return new Date(marcaTiempo * 1000).toLocaleTimeString("es-CO", { hour12: false });
 }
 
+const PUNTOS_MAXIMOS_EN_VIVO = 120;
+let ultimoPuntoEnVivoMs = 0;
+
+/**
+ * Agrega UN punto que llegó por MQTT directamente desde el ESP32 (sin pasar
+ * por el servidor). Máximo 4 puntos por segundo para que la gráfica no se
+ * sature; se conservan los últimos 120 (~30 s).
+ */
+export function agregarPuntoEnVivo(punto) {
+  if (!graficaPeso || !graficaGas) return;
+  const ahora = performance.now();
+  if (ahora - ultimoPuntoEnVivoMs < 250) return;
+  ultimoPuntoEnVivoMs = ahora;
+
+  const etiqueta = formatearHora(Date.now() / 1000);
+  const series = [
+    [graficaPeso, [punto.peso_gramos]],
+    [graficaGas, [punto.gas_adc, punto.voltaje_adc]],
+  ];
+  for (const [grafica, valores] of series) {
+    grafica.data.labels.push(etiqueta);
+    valores.forEach((valor, indice) => grafica.data.datasets[indice].data.push(valor));
+    if (grafica.data.labels.length > PUNTOS_MAXIMOS_EN_VIVO) {
+      grafica.data.labels.shift();
+      grafica.data.datasets.forEach((serie) => serie.data.shift());
+    }
+    grafica.update("none");
+  }
+}
+
 /** Reemplaza los datos de ambas gráficas con el historial recibido del servidor. */
 export function actualizarGraficas(historial) {
   if (!graficaPeso || !graficaGas) return;

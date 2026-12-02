@@ -7,3 +7,8 @@ numpy==2.5.5
 scikit-learn==1.9.1
 joblib==1.6.0
 opencv-python-headless==5.1.0.95
+# Bot de Telegram y lectura del archivo .env
+requests==2.34.2
+python-dotenv==1.2.4
+# Canal en tiempo real con el ESP32 (MQTT)
+paho-mqtt==2.2.0

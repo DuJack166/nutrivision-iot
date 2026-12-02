@@ -5,12 +5,18 @@ Es el "cerebro central" del sistema: une la visión artificial, la red neuronal,
 el ESP32 (real en Wokwi o simulado) y la interfaz web.
 
 Dos modos de operación:
-    WOKWI       -> "Modo IoT en Vivo": el ESP32 simulado en Wokwi llama cada
-                   ~1 s a POST /api/esp32/sincronizar enviando peso y gas, y
-                   recibe la fruta detectada y los comandos remotos pendientes.
+    WOKWI       -> "Modo IoT en Vivo": el ESP32 simulado en Wokwi publica su
+                   telemetría por MQTT varias veces por segundo (canal_mqtt.py)
+                   y recibe al instante la fruta detectada y los comandos.
+                   Respaldo: POST /api/esp32/sincronizar por HTTP cada 2 s.
     LABORATORIO -> "Modo Laboratorio Virtual 3D": respaldo sin ESP32. El
                    servidor simula peso y gas coherentes con la muestra elegida
                    (con un poco de ruido para que parezca una medición real).
+
+Hilos de fondo (arrancan al importar el módulo, ver iniciar_servicios_de_fondo):
+    - canal MQTT (paho-mqtt), bot de Telegram (bot_telegram.py) y un
+      "vigilante" que simula el laboratorio, detecta conexiones del ESP32 y
+      decide cuándo mandar un reporte automático a Telegram.
 
 Ejecutar en local:   .venv/bin/python app.py   ->   http://localhost:5050
 En Render se usa gunicorn (ver Procfile) y el puerto llega en la variable PORT.
@@ -20,15 +26,22 @@ import base64
 import json
 import os
 import random
+import threading
 import time
 from collections import deque
+from hmac import compare_digest
 from pathlib import Path
 from threading import Lock
 
 import joblib
 import numpy as np
+from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request
 
+load_dotenv(Path(__file__).resolve().parent / ".env")  # antes de importar el bot
+
+import bot_telegram
+import canal_mqtt
 from motor_vision import analizar_imagen
 from reglas_estado import (
     GAS_LIMITE_FRESCA, GAS_LIMITE_MADURA, PESO_MINIMO_FRUTA_G,
@@ -46,7 +59,11 @@ ARCHIVO_METRICAS = CARPETA_PROYECTO / "metricas_modelo.json"
 MODO_WOKWI = "WOKWI"
 MODO_LABORATORIO = "LABORATORIO"
 
-SEGUNDOS_TIMEOUT_WOKWI = 12        # sin sincronizar en 12 s -> DESCONECTADO (envío cada 2 s + hasta 8 s de espera HTTPS)
+SEGUNDOS_TIMEOUT_WOKWI = 12        # HTTP: sin sincronizar en 12 s -> DESCONECTADO (envío cada 2 s + hasta 8 s de espera HTTPS)
+SEGUNDOS_TIMEOUT_WOKWI_MQTT = 5    # MQTT: el ESP32 publica al menos 1 vez por segundo
+SEGUNDOS_ENTRE_PUNTOS_HISTORIAL = 0.5  # MQTT llega varias veces/s: la gráfica guarda 2 puntos/s
+SEGUNDOS_ESTABILIDAD_REPORTE = 2.0 # el estado debe mantenerse 2 s antes de avisar por Telegram
+SEGUNDOS_CICLO_VIGILANTE = 0.5
 SEGUNDOS_VIGENCIA_COMANDO = 10     # un comando no entregado en 10 s caduca
 SEGUNDOS_ENTRE_LECTURAS_LAB = 1.0  # una lectura simulada por segundo
 TAMANO_HISTORIAL = 120             # puntos guardados para las gráficas
@@ -77,7 +94,7 @@ COMANDOS_PERMITIDOS = {
     "tara": "Tara remota (poner la báscula en cero)",
     "buzzer": "Probar el buzzer",
     "probar_led": "Probar el LED RGB",
-    "reiniciar_alerta": "Reiniciar la alerta de Telegram",
+    "reiniciar_alerta": "Reiniciar la alerta de SOBREMADURA",
 }
 
 # ---------------------------------------------------------------------------
@@ -104,6 +121,8 @@ candado_estado = Lock()
 estado_sistema = {
     "modo": MODO_LABORATORIO,
     "ultima_sincronizacion_wokwi": 0.0,
+    "canal_esp32": None,           # "MQTT" (tiempo real) o "HTTP" (respaldo)
+    "esp32_presente_mqtt": False,  # mensaje de presencia online/offline del ESP32
     "estado_reportado_esp32": None,
     "alerta_enviada_esp32": False,
     "lectura_actual": {"peso_gramos": 0.0, "gas_adc": 0, "voltaje_adc": 0.0},
@@ -152,8 +171,15 @@ def predecir_fruta(caracteristicas):
 
 
 def wokwi_conectado():
-    """CONECTADO si el ESP32 sincronizó hace menos de 12 segundos."""
+    """
+    CONECTADO si el ESP32 dio señales de vida hace poco:
+      - Por MQTT publica cada segundo: 5 s sin datos = desconectado. Además, si
+        el broker avisa "offline" (última voluntad), se desconecta al instante.
+      - Por HTTP sincroniza cada 2 s y puede tardar hasta 8 s: margen de 12 s.
+    """
     segundos = time.time() - estado_sistema["ultima_sincronizacion_wokwi"]
+    if estado_sistema["canal_esp32"] == "MQTT":
+        return estado_sistema["esp32_presente_mqtt"] and segundos < SEGUNDOS_TIMEOUT_WOKWI_MQTT
     return segundos < SEGUNDOS_TIMEOUT_WOKWI
 
 
@@ -200,9 +226,13 @@ def simular_lectura_laboratorio():
 
 
 def registrar_lectura(lectura, origen):
-    """Guarda la lectura como actual y la agrega al historial de gráficas."""
+    """Guarda la lectura como actual y la agrega al historial de gráficas
+    (como máximo 2 puntos por segundo, aunque MQTT llegue más rápido)."""
     estado_sistema["lectura_actual"] = lectura
-    estado_sistema["historial"].append({
+    historial = estado_sistema["historial"]
+    if historial and time.time() - historial[-1]["marca_tiempo"] < SEGUNDOS_ENTRE_PUNTOS_HISTORIAL:
+        return
+    historial.append({
         "marca_tiempo": round(time.time(), 2),
         "origen": origen,
         **lectura,
@@ -330,10 +360,105 @@ def analisis_publico(analisis, incluir_imagenes=True):
 
 
 def guardar_nuevo_analisis(analisis):
-    """Guarda el análisis como el actual y sube el número de versión."""
+    """Guarda el análisis como el actual, sube el número de versión y se lo
+    envía al ESP32 por MQTT (llega a la OLED en menos de medio segundo)."""
     estado_sistema["version_analisis"] += 1
     analisis["version"] = estado_sistema["version_analisis"]
     estado_sistema["ultimo_analisis"] = analisis
+    canal_mqtt.publicar_vision(analisis["fruta_predicha"], analisis["porcentaje_manchas"], analisis["version"])
+
+
+# ---------------------------------------------------------------------------
+# Telemetría del ESP32 (la usan MQTT y el endpoint HTTP de respaldo)
+# ---------------------------------------------------------------------------
+
+def procesar_telemetria_esp32(datos, canal):
+    """
+    Procesa una lectura del ESP32, venga por MQTT o por HTTP.
+    Llamar con candado_estado adquirido. Lanza ValueError si los datos no
+    son numéricos. Devuelve el análisis actual (o None).
+    """
+    peso = float(datos.get("peso_gramos", 0))
+    gas = int(datos.get("gas_adc", 0))
+    voltaje = datos.get("voltaje_adc")
+    voltaje = round(float(voltaje), 3) if isinstance(voltaje, (int, float)) else adc_a_voltaje(gas)
+
+    estado_sistema["ultima_sincronizacion_wokwi"] = time.time()
+    estado_sistema["canal_esp32"] = canal
+    if canal == "MQTT":
+        estado_sistema["esp32_presente_mqtt"] = True
+    estado_sistema["estado_reportado_esp32"] = datos.get("estado_esp32")
+    estado_sistema["alerta_enviada_esp32"] = bool(datos.get("alerta_enviada", False))
+
+    analisis = estado_sistema["ultimo_analisis"]
+    # En Modo Laboratorio las lecturas del ESP32 no se mezclan con las simuladas.
+    if estado_sistema["modo"] != MODO_WOKWI:
+        return analisis
+
+    lectura = {"peso_gramos": round(peso, 1), "gas_adc": gas, "voltaje_adc": voltaje}
+    registrar_lectura(lectura, MODO_WOKWI)
+    if analisis:
+        completar_diagnostico(analisis, lectura)
+        # La prueba se registra una vez, cuando llega la primera lectura con
+        # peso real sobre la báscula después de colocar la muestra.
+        if analisis.get("pendiente_registro_wokwi") and peso > PESO_MINIMO_FRUTA_G:
+            registrar_prueba(analisis, lectura, MODO_WOKWI)
+            analisis["pendiente_registro_wokwi"] = False
+    return analisis
+
+
+def al_recibir_telemetria_mqtt(datos):
+    """Callback de canal_mqtt: una lectura del ESP32 llegó por MQTT."""
+    with candado_estado:
+        procesar_telemetria_esp32(datos, "MQTT")
+
+
+def al_cambiar_presencia_mqtt(en_linea):
+    """Callback de canal_mqtt: el ESP32 avisó 'online' o el broker avisó 'offline'."""
+    with candado_estado:
+        estado_sistema["esp32_presente_mqtt"] = en_linea
+        if en_linea:
+            estado_sistema["canal_esp32"] = "MQTT"
+            estado_sistema["ultima_sincronizacion_wokwi"] = time.time()
+
+
+def al_recibir_alerta_mqtt(datos):
+    """Callback de canal_mqtt: el ESP32 activó su alarma local de SOBREMADURA."""
+    bot_telegram.notificar_alerta_esp32(datos)
+
+
+# ---------------------------------------------------------------------------
+# Comandos remotos (los usan la web, Telegram y el endpoint /api/comando)
+# ---------------------------------------------------------------------------
+
+def ejecutar_comando_remoto(comando, ya_entregado_por_mqtt=False):
+    """
+    Aplica un comando. Llamar con candado_estado adquirido.
+    Modo Wokwi: se entrega al ESP32 por el camino más rápido disponible:
+        1. Si la página ya lo publicó por MQTT, no se repite.
+        2. Si el ESP32 está en MQTT, el servidor lo publica (~0,2 s).
+        3. Si no, queda en la cola HTTP y sale en la próxima sincronización.
+    Modo Laboratorio: se aplica al gemelo virtual.
+    Devuelve el canal usado: "MQTT", "COLA_HTTP" o "LABORATORIO".
+    """
+    canal = "LABORATORIO"
+    if estado_sistema["modo"] == MODO_WOKWI:
+        esp32_en_mqtt = estado_sistema["canal_esp32"] == "MQTT" and wokwi_conectado()
+        if esp32_en_mqtt and (ya_entregado_por_mqtt or canal_mqtt.publicar_comando(comando)):
+            canal = "MQTT"
+        else:
+            # Solo se encola para el ESP32 real: así no recibe comandos
+            # "viejos" que se dieron mientras se usaba el laboratorio virtual.
+            estado_sistema["cola_comandos"].append({"comando": comando, "marca_tiempo": time.time()})
+            canal = "COLA_HTTP"
+    if comando == "tara":
+        estado_sistema["tara_aplicada"] = True
+    if estado_sistema["modo"] == MODO_LABORATORIO and comando == "tara":
+        # Tara virtual: lo que pesa ahora pasa a ser el nuevo cero.
+        estado_sistema["offset_tara_lab_g"] += estado_sistema["lectura_actual"]["peso_gramos"]
+    if comando == "reiniciar_alerta":
+        estado_sistema["alerta_enviada_esp32"] = False
+    return canal
 
 
 # ---------------------------------------------------------------------------
@@ -362,7 +487,7 @@ def pagina_principal():
 @app.post("/api/esp32/sincronizar")
 def sincronizar_esp32():
     """
-    Canal bidireccional con el ESP32 (Wokwi).
+    Canal HTTP de RESPALDO con el ESP32 (se usa si MQTT no está disponible).
     El ESP32 ENVÍA: peso_gramos, gas_adc, voltaje_adc, estado_esp32, alerta_enviada.
     El servidor RESPONDE: fruta, porcentaje_manchas, estado_diagnosticado y los
     comandos remotos pendientes (se entregan UNA sola vez y se borran).
@@ -371,43 +496,29 @@ def sincronizar_esp32():
     if not isinstance(datos, dict):
         return respuesta_error("Se esperaba un JSON con las lecturas del ESP32.")
 
-    try:
-        peso = float(datos.get("peso_gramos", 0))
-        gas = int(datos.get("gas_adc", 0))
-    except (TypeError, ValueError):
-        return respuesta_error("peso_gramos y gas_adc deben ser numéricos.")
-    voltaje = datos.get("voltaje_adc")
-    voltaje = round(float(voltaje), 3) if isinstance(voltaje, (int, float)) else adc_a_voltaje(gas)
-
     with candado_estado:
-        estado_sistema["ultima_sincronizacion_wokwi"] = time.time()
-        estado_sistema["estado_reportado_esp32"] = datos.get("estado_esp32")
-        estado_sistema["alerta_enviada_esp32"] = bool(datos.get("alerta_enviada", False))
-
-        lectura = {"peso_gramos": round(peso, 1), "gas_adc": gas, "voltaje_adc": voltaje}
-        registrar_lectura(lectura, MODO_WOKWI)
-
-        analisis = estado_sistema["ultimo_analisis"]
-        if analisis:
-            completar_diagnostico(analisis, lectura)
-            # La prueba se registra una vez, cuando llega la primera lectura con
-            # peso real sobre la báscula después de colocar la muestra.
-            if analisis.get("pendiente_registro_wokwi") and peso > PESO_MINIMO_FRUTA_G:
-                registrar_prueba(analisis, lectura, MODO_WOKWI)
-                analisis["pendiente_registro_wokwi"] = False
+        alerta_antes = estado_sistema["alerta_enviada_esp32"]
+        try:
+            analisis = procesar_telemetria_esp32(datos, "HTTP")
+        except (TypeError, ValueError):
+            return respuesta_error("peso_gramos y gas_adc deben ser numéricos.")
+        # Por HTTP no existe el tema "alertas": se detecta el cambio de bandera.
+        if estado_sistema["alerta_enviada_esp32"] and not alerta_antes:
+            bot_telegram.notificar_alerta_esp32({
+                "fruta": analisis["fruta_predicha"] if analisis else "—",
+                "peso_gramos": datos.get("peso_gramos", 0), "gas_adc": datos.get("gas_adc", 0),
+            })
 
         comandos = comandos_vigentes()
         estado_sistema["cola_comandos"] = []
-
+        manchas = analisis["porcentaje_manchas"] if analisis else 0.0
+        fruta = analisis["fruta_predicha"] if analisis else None
         return jsonify({
             "ok": True,
-            "fruta": analisis["fruta_predicha"] if analisis else "Ninguna",
-            "porcentaje_manchas": analisis["porcentaje_manchas"] if analisis else 0.0,
+            "fruta": fruta or "Ninguna",
+            "porcentaje_manchas": manchas,
             "estado_diagnosticado": diagnosticar_estado(
-                gas,
-                analisis["porcentaje_manchas"] if analisis else 0.0,
-                analisis["fruta_predicha"] if analisis else None,
-                peso,
+                int(datos.get("gas_adc", 0)), manchas, fruta, float(datos.get("peso_gramos", 0)),
             ),
             "comandos": comandos,
         })
@@ -420,10 +531,6 @@ def obtener_estado():
     version_cliente = request.args.get("version_analisis", type=int)
     with candado_estado:
         ahora = time.time()
-        modo_lab = estado_sistema["modo"] == MODO_LABORATORIO
-        if modo_lab and ahora - estado_sistema["ultima_lectura_lab"] >= SEGUNDOS_ENTRE_LECTURAS_LAB:
-            estado_sistema["ultima_lectura_lab"] = ahora
-            registrar_lectura(simular_lectura_laboratorio(), MODO_LABORATORIO)
 
         analisis_en_vivo = analisis_publico(
             estado_sistema["ultimo_analisis"],
@@ -440,6 +547,8 @@ def obtener_estado():
             "ok": True,
             "modo": estado_sistema["modo"],
             "conexion_wokwi": "CONECTADO" if wokwi_conectado() else "DESCONECTADO",
+            "canal_esp32": estado_sistema["canal_esp32"],
+            "mqtt_servidor_conectado": canal_mqtt.canal_conectado(),
             "segundos_desde_ultima_sincronizacion": segundos_sin_sync,
             "estado_reportado_esp32": estado_sistema["estado_reportado_esp32"],
             "alerta_enviada_esp32": estado_sistema["alerta_enviada_esp32"],
@@ -450,6 +559,7 @@ def obtener_estado():
             "tara_aplicada": estado_sistema["tara_aplicada"],
             "ultimo_analisis": analisis_en_vivo,
             "total_pruebas": len(estado_sistema["registro_pruebas"]),
+            "telegram": bot_telegram.estado_bot(),
         })
 
 
@@ -461,13 +571,23 @@ def cambiar_modo():
     if modo not in (MODO_WOKWI, MODO_LABORATORIO):
         return respuesta_error("Modo inválido. Usa 'WOKWI' o 'LABORATORIO'.")
     with candado_estado:
-        estado_sistema["modo"] = modo
+        aplicar_modo(modo)
     return jsonify({"ok": True, "modo": modo})
+
+
+def aplicar_modo(modo):
+    """Cambia de modo. Llamar con candado_estado adquirido. Al cambiar se
+    limpian lecturas e historial para no mezclar datos simulados y reales."""
+    if estado_sistema["modo"] != modo:
+        estado_sistema["lectura_actual"] = {"peso_gramos": 0.0, "gas_adc": 0, "voltaje_adc": 0.0}
+        estado_sistema["historial"].clear()
+        estado_sistema["ultima_lectura_lab"] = 0.0
+    estado_sistema["modo"] = modo
 
 
 @app.get("/api/dataset")
 def listar_dataset():
-    """Las 135 muestras (15 por fruta y estado) para la galería filtrable."""
+    """Las muestras del dataset (15 por fruta y estado) para la galería filtrable."""
     return jsonify({"ok": True, "total": len(muestras_dataset), "muestras": muestras_dataset})
 
 
@@ -486,12 +606,20 @@ def seleccionar_muestra():
             muestra = muestras_por_id[int(datos.get("id"))]
         except (TypeError, ValueError, KeyError):
             return respuesta_error(f"Muestra no encontrada. Envía un 'id' entre 1 y {len(muestras_dataset)}.", 404)
+    if not (CARPETA_PROYECTO / muestra["ruta_imagen"]).is_file():
+        return respuesta_error("Imagen del dataset ausente. Usa Subir foto o restaura static/dataset.", 404)
 
     try:
-        analisis = analizar_muestra(CARPETA_PROYECTO / muestra["ruta_imagen"], muestra)
+        modo, analisis = colocar_muestra(muestra)
     except ValueError as error:
         return respuesta_error(str(error))
+    return jsonify({"ok": True, "modo": modo, "analisis": analisis_publico(analisis)})
 
+
+def colocar_muestra(muestra):
+    """Analiza una muestra del dataset y la deja "sobre la báscula".
+    Devuelve (modo, análisis). Lo usan la web y el bot de Telegram."""
+    analisis = analizar_muestra(CARPETA_PROYECTO / muestra["ruta_imagen"], muestra)
     with candado_estado:
         estado_sistema["muestra_colocada"] = muestra
         estado_sistema["offset_tara_lab_g"] = 0.0
@@ -511,7 +639,7 @@ def seleccionar_muestra():
             analisis["pendiente_registro_wokwi"] = True
 
         guardar_nuevo_analisis(analisis)
-        return jsonify({"ok": True, "modo": modo, "analisis": analisis_publico(analisis)})
+        return modo, analisis
 
 
 @app.post("/api/vision/subir")
@@ -569,8 +697,9 @@ def analizar_foto_subida():
 
 @app.post("/api/comando")
 def encolar_comando():
-    """Modo Wokwi: pone el comando en la cola del ESP32 (se entrega en la
-    próxima sincronización). Modo Laboratorio: se aplica al gemelo virtual."""
+    """Modo Wokwi: entrega el comando al ESP32 (MQTT al instante o cola HTTP).
+    Modo Laboratorio: se aplica al gemelo virtual.
+    Body: {"comando": "tara", "entregado_por_mqtt": false}"""
     datos = request.get_json(silent=True) or {}
     comando = str(datos.get("comando", "")).strip().lower()
     if comando not in COMANDOS_PERMITIDOS:
@@ -579,22 +708,12 @@ def encolar_comando():
         )
 
     with candado_estado:
-        if estado_sistema["modo"] == MODO_WOKWI:
-            # Solo se encola para el ESP32 real: así no recibe comandos
-            # "viejos" que se dieron mientras se usaba el laboratorio virtual.
-            estado_sistema["cola_comandos"].append({"comando": comando, "marca_tiempo": time.time()})
-        if comando == "tara":
-            estado_sistema["tara_aplicada"] = True
-        if estado_sistema["modo"] == MODO_LABORATORIO and comando == "tara":
-            # Tara virtual: lo que pesa ahora pasa a ser el nuevo cero.
-            estado_sistema["offset_tara_lab_g"] += estado_sistema["lectura_actual"]["peso_gramos"]
-        if comando == "reiniciar_alerta":
-            estado_sistema["alerta_enviada_esp32"] = False
-
+        canal = ejecutar_comando_remoto(comando, bool(datos.get("entregado_por_mqtt")))
         return jsonify({
             "ok": True,
             "comando": comando,
             "descripcion": COMANDOS_PERMITIDOS[comando],
+            "canal": canal,
             "cola_comandos": comandos_vigentes(),
             "esp32_conectado": wokwi_conectado(),
         })
@@ -609,6 +728,11 @@ def calcular_analisis_error():
         - Estimación nutricional por prueba.
         - Exactitud de fruta y de estado + matriz real vs. diagnosticado.
     """
+    return jsonify({"ok": True, **resumir_pruebas()})
+
+
+def resumir_pruebas():
+    """Calcula el análisis de error de todas las pruebas registradas."""
     with candado_estado:
         pruebas = list(estado_sistema["registro_pruebas"])
 
@@ -646,12 +770,11 @@ def calcular_analisis_error():
         "exactitud_estado": promedio([1.0 if f["acierto_estado"] else 0.0 for f in filas]),
         "voltaje_medio_adc": promedio([f["voltaje_adc"] for f in filas]),
     }
-    return jsonify({
-        "ok": True,
+    return {
         "resumen": resumen,
         "matriz_estados": {"etiquetas": estados, "valores": matriz_estados},
         "pruebas": filas,
-    })
+    }
 
 
 @app.get("/api/metricas")
@@ -660,6 +783,223 @@ def obtener_metricas():
     return jsonify({"ok": True, "metricas": metricas_modelo})
 
 
+@app.get("/api/config")
+def obtener_configuracion():
+    """Datos para que la página se conecte al broker MQTT (tiempo real)."""
+    return jsonify({"ok": True, "mqtt": canal_mqtt.configuracion_para_navegador()})
+
+
+# ---------------------------------------------------------------------------
+# Telegram: funciones que el bot usa para leer y controlar el sistema
+# ---------------------------------------------------------------------------
+
+def construir_reporte_actual():
+    """Datos de la fruta que está sobre la báscula (o None si no hay peso).
+    Llamar con candado_estado adquirido."""
+    analisis = estado_sistema["ultimo_analisis"]
+    lectura = estado_sistema["lectura_actual"]
+    if not analisis or lectura["peso_gramos"] <= PESO_MINIMO_FRUTA_G:
+        return None
+    nutricion = estimar_nutricion(analisis["fruta_predicha"], lectura["peso_gramos"])
+    muestra = analisis.get("muestra")
+    return {
+        "fruta": analisis["fruta_predicha"],
+        "peso": lectura["peso_gramos"],
+        "calorias": nutricion["calorias_kcal"],
+        "azucares": nutricion["azucares_g"],
+        "estado": estado_actual_diagnosticado(),
+        "gas_adc": lectura["gas_adc"],
+        "voltaje": lectura["voltaje_adc"],
+        "manchas": analisis["porcentaje_manchas"],
+        "confianza": analisis["confianza"] * 100,
+        "modo": estado_sistema["modo"],
+        "version": analisis["version"],
+        "fruta_real": muestra["fruta"] if muestra else None,
+        "estado_real": muestra["estado_real"] if muestra else None,
+    }
+
+
+def imagen_analisis_actual():
+    """PNG (bytes) con el contorno y las manchas pintadas por OpenCV."""
+    with candado_estado:
+        analisis = estado_sistema["ultimo_analisis"]
+        texto = analisis.get("imagen_anotada_base64") if analisis else None
+    return base64.b64decode(texto) if texto else None
+
+
+def estado_para_telegram():
+    with candado_estado:
+        analisis = estado_sistema["ultimo_analisis"]
+        return {
+            "modo": estado_sistema["modo"],
+            "esp32_conectado": wokwi_conectado(),
+            "canal_esp32": estado_sistema["canal_esp32"] or "—",
+            "segundos_sync": time.time() - estado_sistema["ultima_sincronizacion_wokwi"],
+            "lectura": dict(estado_sistema["lectura_actual"]),
+            "estado": estado_actual_diagnosticado(),
+            "fruta": analisis["fruta_predicha"] if analisis else None,
+        }
+
+
+def reporte_para_telegram():
+    with candado_estado:
+        return construir_reporte_actual()
+
+
+def comando_desde_telegram(comando):
+    if comando not in COMANDOS_PERMITIDOS:
+        return False, "Comando inválido"
+    with candado_estado:
+        canal = ejecutar_comando_remoto(comando)
+        conectado = wokwi_conectado()
+    descripcion = COMANDOS_PERMITIDOS[comando]
+    if canal == "MQTT":
+        return True, f"{descripcion}: enviado al ESP32 al instante"
+    if canal == "COLA_HTTP":
+        return conectado, f"{descripcion}: en cola HTTP" + ("" if conectado else " (ESP32 desconectado)")
+    return True, f"{descripcion}: aplicado en el laboratorio virtual"
+
+
+def modo_desde_telegram(modo):
+    with candado_estado:
+        aplicar_modo(modo)
+
+
+def resumen_para_telegram():
+    return {
+        "modelo": {
+            "nombre": metricas_modelo.get("modelo", "MLP"),
+            "exactitud": metricas_modelo["exactitud"],
+            "fotos_prueba": metricas_modelo["datos"]["fotos_prueba"],
+            "fotos_entrenamiento": metricas_modelo["datos"]["fotos_entrenamiento"],
+            "entradas": metricas_modelo["arquitectura"]["entradas"],
+        },
+        "pruebas": resumir_pruebas()["resumen"],
+    }
+
+
+@app.get("/api/telegram/estado")
+def estado_telegram():
+    return jsonify({"ok": True, "telegram": bot_telegram.estado_bot()})
+
+
+@app.post("/api/telegram/reporte")
+def enviar_reporte_telegram():
+    """
+    Botón "Enviar reporte a Telegram" de la web.
+    Si existe TELEGRAM_REPORT_KEY (recomendado en Render), la petición debe
+    traer la cabecera X-Report-Key con esa clave: así nadie que encuentre la
+    página pública puede llenar el chat de mensajes.
+    """
+    clave = os.getenv("TELEGRAM_REPORT_KEY", "")
+    clave_recibida = request.headers.get("X-Report-Key", "")
+    if clave and not compare_digest(clave_recibida.encode(), clave.encode()):
+        return respuesta_error("Clave de reporte incorrecta.", 403)
+    if not bot_telegram.configurado():
+        return respuesta_error("Telegram no está configurado (TELEGRAM_TOKEN y TELEGRAM_CHAT_ID en .env).", 503)
+    with candado_estado:
+        reporte = construir_reporte_actual()
+    if not reporte:
+        return respuesta_error("Coloca una fruta con peso sobre la báscula antes de enviar el reporte.")
+    if not bot_telegram.enviar_reporte_manual(reporte, imagen_analisis_actual()):
+        return respuesta_error("Telegram no confirmó el envío (revisa el token y la conexión).", 502)
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# Vigilante: hilo de fondo que mantiene vivo el sistema aunque nadie tenga
+# la página abierta (por ejemplo, si solo se usa el bot de Telegram).
+# ---------------------------------------------------------------------------
+vigilante = {
+    "wokwi_conectado_antes": False,
+    "clave_candidata": None,       # (versión de análisis, estado) observada
+    "candidata_desde": 0.0,
+    "ultima_clave_reportada": None,
+}
+
+
+def revisar_sistema():
+    """
+    Una vuelta del vigilante (cada 0,5 s):
+      1. Modo Laboratorio: genera la lectura simulada de cada segundo.
+      2. Detecta si el ESP32 se conectó o desconectó: avisa a Telegram y, al
+         conectarse, activa solo el Modo IoT en Vivo.
+      3. Reporte automático: si la fruta + estado se mantienen 2 s sin
+         cambiar y aún no se reportaron, se manda el reporte con foto.
+    """
+    ahora = time.time()
+    with candado_estado:
+        if estado_sistema["modo"] == MODO_LABORATORIO and \
+                ahora - estado_sistema["ultima_lectura_lab"] >= SEGUNDOS_ENTRE_LECTURAS_LAB:
+            estado_sistema["ultima_lectura_lab"] = ahora
+            registrar_lectura(simular_lectura_laboratorio(), MODO_LABORATORIO)
+
+        conectado = wokwi_conectado()
+        cambio_conexion = conectado != vigilante["wokwi_conectado_antes"]
+        vigilante["wokwi_conectado_antes"] = conectado
+        canal = estado_sistema["canal_esp32"] or "HTTP"
+        if cambio_conexion and conectado and estado_sistema["modo"] != MODO_WOKWI:
+            aplicar_modo(MODO_WOKWI)
+            print(f"[SISTEMA] ESP32 detectado por {canal}: Modo IoT en Vivo activado.")
+
+        reporte = construir_reporte_actual()
+        if estado_sistema["modo"] == MODO_WOKWI and not conectado:
+            reporte = None
+
+    if cambio_conexion:
+        print(f"[SISTEMA] ESP32 {'CONECTADO' if conectado else 'DESCONECTADO'} ({canal})")
+        bot_telegram.notificar_conexion_esp32(conectado, canal)
+
+    if not reporte or reporte["estado"] not in ("FRESCA", "MADURA", "SOBREMADURA"):
+        vigilante["clave_candidata"] = None
+        return
+    clave = (reporte["version"], reporte["estado"])
+    if clave != vigilante["clave_candidata"]:
+        vigilante["clave_candidata"] = clave
+        vigilante["candidata_desde"] = ahora
+        return
+    estable = ahora - vigilante["candidata_desde"] >= SEGUNDOS_ESTABILIDAD_REPORTE
+    if estable and clave != vigilante["ultima_clave_reportada"]:
+        if bot_telegram.notificar_reporte(reporte, imagen_analisis_actual()):
+            vigilante["ultima_clave_reportada"] = clave
+
+
+def ciclo_vigilante():
+    while True:
+        try:
+            revisar_sistema()
+        except Exception as error:  # el vigilante nunca debe morir
+            print(f"[VIGILANTE] Error: {error!r}")
+        time.sleep(SEGUNDOS_CICLO_VIGILANTE)
+
+
+_servicios_iniciados = False
+
+
+def iniciar_servicios_de_fondo():
+    """Arranca MQTT, el bot de Telegram y el vigilante (una sola vez)."""
+    global _servicios_iniciados
+    if _servicios_iniciados or os.getenv("NUTRIVISION_SIN_HILOS") == "1":
+        return
+    _servicios_iniciados = True
+    canal_mqtt.iniciar_canal_mqtt(al_recibir_telemetria_mqtt, al_recibir_alerta_mqtt, al_cambiar_presencia_mqtt)
+    bot_telegram.iniciar_bot({
+        "obtener_estado": estado_para_telegram,
+        "obtener_reporte": reporte_para_telegram,
+        "obtener_imagen": imagen_analisis_actual,
+        "obtener_resumen": resumen_para_telegram,
+        "ejecutar_comando": comando_desde_telegram,
+        "colocar_fruta_aleatoria": lambda: colocar_muestra(random.choice(muestras_dataset)),
+        "cambiar_modo": modo_desde_telegram,
+    })
+    threading.Thread(target=ciclo_vigilante, name="vigilante", daemon=True).start()
+
+
+# gunicorn importa este módulo (app:app) y Flask local lo ejecuta: en ambos
+# casos los servicios de fondo arrancan aquí, una sola vez por proceso.
+iniciar_servicios_de_fondo()
+
+
 if __name__ == "__main__":
     puerto = int(os.environ.get("PORT", 5050))
-    app.run(host="0.0.0.0", port=puerto, debug=False)
+    app.run(host="0.0.0.0", port=puerto, debug=False, threaded=True)

@@ -7,7 +7,9 @@ Además mide qué tan bien se acierta el ESTADO (FRESCA / MADURA / SOBREMADURA)
 con las reglas de reglas_estado.py usando la fruta que predijo la red.
 
 Datos:
-    ENTRENAMIENTO -> dataset_crudo/dataset/train (hasta 400 fotos por carpeta).
+    ENTRENAMIENTO -> dataset_crudo/dataset/train (hasta 800 fotos por carpeta,
+                     cada una con 1 copia "aumentada": otra luz, otro color de
+                     cámara, desenfoque y giro -> ~9 600 ejemplos).
     PRUEBA        -> las 135 fotos de static/dataset/ (15 por fruta y estado).
 
 ¡Cuidado con la fuga de datos de Kaggle!
@@ -24,6 +26,17 @@ Datos:
 ¿Por qué MLPClassifier?
     Es un perceptrón multicapa (red neuronal densa) liviano: entrena en
     segundos en un portátil, no necesita GPU y cabe en un archivo pequeño.
+
+Versión 2 del entrenamiento (mejoras):
+    1. 223 características (antes 44): color de la cáscara SANA, forma,
+       textura e histograma de bordes (ver motor_vision.py). Antes una naranja
+       podrida se confundía con banano porque todo se veía café.
+    2. Aumento de datos: cada foto se repite con otra iluminación y otro
+       balance de blancos. Así la red no depende de la luz de Kaggle y
+       funciona mejor con fotos del celular o la cámara web.
+    3. Comité de 5 redes MLP que votan (promedian sus probabilidades). Cada
+       red arranca con pesos aleatorios distintos y se equivoca en casos
+       distintos; el promedio es más estable que una sola red.
 """
 
 import json
@@ -32,15 +45,18 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+import cv2
 import joblib
 import numpy as np
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.ensemble import VotingClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from motor_vision import (
-    analizar_imagen, calcular_firma_visual, obtener_nombres_caracteristicas, son_fotos_duplicadas,
+    analizar_imagen, calcular_firma_visual, cargar_imagen_bgr, obtener_nombres_caracteristicas,
+    redimensionar_para_analisis, son_fotos_duplicadas,
 )
 from reglas_estado import ESTADOS, diagnosticar_estado, diagnosticar_estado_solo_vision
 
@@ -50,8 +66,16 @@ ARCHIVO_METADATA = CARPETA_PROYECTO / "datos_dataset.json"
 ARCHIVO_MODELO = CARPETA_PROYECTO / "modelo_frutas.joblib"
 ARCHIVO_METRICAS = CARPETA_PROYECTO / "metricas_modelo.json"
 
-FOTOS_POR_CARPETA = 400
+FOTOS_POR_CARPETA = 800
+COPIAS_AUMENTADAS_POR_FOTO = 1
 SEMILLA = 42
+
+# Arquitectura del comité de redes neuronales.
+CAPAS_OCULTAS = (128, 64)
+REDES_EN_COMITE = 5
+# alpha = regularización L2: castiga pesos muy grandes para que la red no
+# memorice detalles de Kaggle y generalice a fotos nuevas.
+REGULARIZACION_ALPHA = 1.0
 CLASES = ["Manzana", "Banano", "Naranja"]
 
 # Prefijos que Kaggle agrega a las copias aumentadas de una misma foto.
@@ -108,9 +132,28 @@ def es_gemela_de_prueba(archivos_del_grupo, firmas_prueba):
     return any(son_fotos_duplicadas(firma, firma_prueba) for firma_prueba in firmas_prueba)
 
 
+def crear_copia_aumentada(imagen_bgr, generador_aleatorio):
+    """
+    Aumento de datos: devuelve una versión "fotografiada distinto" de la fruta.
+      - Brillo y contraste aleatorios (otra iluminación).
+      - Ganancia distinta por canal B, G, R (otro balance de blancos de cámara).
+      - Desenfoque leve la mitad de las veces (cámara web, foto movida).
+      - Giro de 0, 90, 180 o 270 grados (la fruta puede estar en cualquier posición).
+    """
+    copia = imagen_bgr.astype(np.float32)
+    copia = copia * generador_aleatorio.uniform(0.75, 1.2) + generador_aleatorio.uniform(-20, 20)
+    copia = copia * np.array([generador_aleatorio.uniform(0.9, 1.1) for _ in range(3)])
+    copia = np.clip(copia, 0, 255).astype(np.uint8)
+    if generador_aleatorio.random() < 0.5:
+        copia = cv2.GaussianBlur(copia, (3, 3), 0)
+    giros = generador_aleatorio.choice([0, 1, 2, 3])
+    return np.rot90(copia, giros).copy()
+
+
 def cargar_datos_entrenamiento():
     """
-    Toma hasta 400 fotos por carpeta de TRAIN y calcula sus características.
+    Toma hasta 800 fotos por carpeta de TRAIN (+ sus copias aumentadas) y
+    calcula sus características.
     Antes excluye (1) todas las variantes de las fotos de prueba por nombre
     y (2) las fotos "gemelas" de una foto de prueba aunque tengan otro nombre.
     """
@@ -143,6 +186,13 @@ def cargar_datos_entrenamiento():
             caracteristicas.append(analisis["caracteristicas"])
             etiquetas.append(fruta)
             usadas += 1
+            imagen_original = redimensionar_para_analisis(cargar_imagen_bgr(archivo))
+            for _ in range(COPIAS_AUMENTADAS_POR_FOTO):
+                copia = crear_copia_aumentada(imagen_original, generador_aleatorio)
+                analisis_copia = analizar_imagen(copia, incluir_imagen_anotada=False)
+                if analisis_copia["segmentacion_valida"]:
+                    caracteristicas.append(analisis_copia["caracteristicas"])
+                    etiquetas.append(fruta)
             if usadas == FOTOS_POR_CARPETA:
                 break
         print(f"  train/{carpeta:14s}: {usadas} fotos usadas")
@@ -201,26 +251,35 @@ def evaluar_estados(frutas_predichas, estados_reales, manchas, gases):
     }
 
 
+def crear_red_neuronal(semilla):
+    """Una red MLP: 223 entradas -> 128 -> 64 -> 3 salidas (ReLU).
+    early_stopping detiene el entrenamiento cuando deja de mejorar en un 10 %
+    de validación interna, para evitar el sobreajuste."""
+    return MLPClassifier(
+        hidden_layer_sizes=CAPAS_OCULTAS,
+        activation="relu",
+        alpha=REGULARIZACION_ALPHA,
+        early_stopping=True,
+        max_iter=500,
+        random_state=semilla,
+    )
+
+
 def crear_modelo():
     """
     Pipeline de dos pasos:
       1. StandardScaler: pone todas las características en la misma escala
          (media 0, desviación 1). Sin esto, la red aprendería peor porque
          unas variables tienen valores mucho más grandes que otras.
-      2. MLPClassifier: red con 2 capas ocultas (64 y 32 neuronas).
-         early_stopping detiene el entrenamiento cuando deja de mejorar
-         para evitar el sobreajuste (memorizar en vez de aprender).
+      2. Comité (VotingClassifier "soft") de 5 redes MLP: cada una da sus
+         probabilidades y el comité las PROMEDIA. Gana la fruta con el mayor
+         promedio. Así un error aislado de una red no decide el resultado.
     """
-    return Pipeline([
-        ("escalador", StandardScaler()),
-        ("red_neuronal", MLPClassifier(
-            hidden_layer_sizes=(64, 32),
-            activation="relu",
-            early_stopping=True,
-            max_iter=500,
-            random_state=SEMILLA,
-        )),
-    ])
+    comite = VotingClassifier(
+        [(f"red_{numero}", crear_red_neuronal(SEMILLA + numero)) for numero in range(REDES_EN_COMITE)],
+        voting="soft",
+    )
+    return Pipeline([("escalador", StandardScaler()), ("comite_redes", comite)])
 
 
 def main():
@@ -236,8 +295,10 @@ def main():
     print("\nEntrenando red neuronal...")
     modelo = crear_modelo()
     modelo.fit(x_entrenamiento, y_entrenamiento)
-    red = modelo.named_steps["red_neuronal"]
-    print(f"  Épocas: {red.n_iter_} | validación interna: {red.best_validation_score_:.4f}")
+    redes = modelo.named_steps["comite_redes"].estimators_
+    epocas = [int(red.n_iter_) for red in redes]
+    validaciones = [round(float(red.best_validation_score_), 4) for red in redes]
+    print(f"  Épocas por red: {epocas} | validación interna por red: {validaciones}")
 
     # ----- Evaluación estricta sobre fotos no vistas: FRUTA -----
     y_predicho = modelo.predict(x_prueba)
@@ -265,13 +326,17 @@ def main():
 
     metricas = {
         "fecha_entrenamiento": datetime.now().isoformat(timespec="seconds"),
-        "modelo": "MLPClassifier (scikit-learn)",
+        "modelo": "Comité de 5 MLPClassifier (scikit-learn, voto suave)",
         "arquitectura": {
             "entradas": int(x_entrenamiento.shape[1]),
-            "capas_ocultas": [64, 32],
+            "capas_ocultas": list(CAPAS_OCULTAS),
             "salidas": len(CLASES),
             "activacion": "relu",
-            "epocas": int(red.n_iter_),
+            "epocas": int(round(np.mean(epocas))),
+            "epocas_por_red": epocas,
+            "redes_en_comite": REDES_EN_COMITE,
+            "regularizacion_alpha": REGULARIZACION_ALPHA,
+            "aumento_de_datos": f"{COPIAS_AUMENTADAS_POR_FOTO} copia por foto (brillo, balance de blancos, desenfoque, giro)",
         },
         "datos": {
             "ruta_entrenamiento": "dataset_crudo/dataset/train",

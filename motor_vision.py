@@ -82,6 +82,16 @@ BINS_MATIZ = 18
 BINS_SATURACION = 8
 BINS_BRILLO = 8
 
+# Histograma de bordes (HOG simplificado): la fruta recortada se lleva a
+# 64x64 px y se divide en 4x4 celdas de 16 px; en cada celda se cuenta en qué
+# dirección van los bordes (9 direcciones de 20°). 4 x 4 x 9 = 144 números.
+LADO_RECORTE_BORDES = 64
+CELDAS_POR_LADO_BORDES = 4
+DIRECCIONES_BORDES = 9
+
+# Erosión para medir la textura lejos del contorno (el borde siempre es "rugoso").
+EROSION_TEXTURA = 9
+
 # Tamaño de trabajo: reducimos la imagen para que el análisis sea rápido
 # y para que todas las fotos se procesen a una escala parecida.
 LADO_MAXIMO_ANALISIS = 400
@@ -101,7 +111,10 @@ def cargar_imagen_bgr(origen):
     sin este paso, las zonas transparentes podrían verse negras y confundirse
     con manchas.
     """
-    if isinstance(origen, (bytes, bytearray)):
+    if isinstance(origen, np.ndarray):
+        # Imagen ya cargada en memoria (p. ej. una copia aumentada al entrenar).
+        imagen = origen.copy()
+    elif isinstance(origen, (bytes, bytearray)):
         arreglo_bytes = np.frombuffer(origen, dtype=np.uint8)
         imagen = cv2.imdecode(arreglo_bytes, cv2.IMREAD_UNCHANGED)
     else:
@@ -319,6 +332,18 @@ def calcular_porcentaje_manchas(mascara_manchas, mascara_fruta):
 # ---------------------------------------------------------------------------
 # 4. Características para la red neuronal
 # ---------------------------------------------------------------------------
+# El vector tiene 223 números agrupados en 5 bloques (cada uno responde una
+# pregunta distinta que ayuda a reconocer la fruta):
+#   A. Color general (44)      -> ¿de qué colores es la fruta? ¿qué forma tiene?
+#   B. Color de la cáscara SANA (29) -> ¿de qué color era antes de pudrirse?
+#   C. Forma redonda/alargada (3)    -> circularidad, extensión, excentricidad.
+#   D. Textura (3)              -> la naranja tiene poros; la manzana es lisa.
+#   E. Histograma de bordes (144)    -> silueta y dirección de los bordes.
+#
+# ¿Por qué se agregaron B, C, D y E? La primera versión (solo el bloque A)
+# confundía naranjas podridas con bananos: al pudrirse, TODA la cáscara se
+# vuelve café y los promedios de color se parecen. Pero la parte que sigue
+# sana conserva su color original y la silueta redonda no cambia.
 
 def _histograma_normalizado(canal, mascara, numero_bins, rango_maximo):
     """Histograma de un canal SOLO sobre la fruta, normalizado para sumar 1.
@@ -341,21 +366,26 @@ def obtener_nombres_caracteristicas():
         "desv_matiz", "desv_saturacion", "desv_brillo",
         "relacion_aspecto", "solidez", "fraccion_area", "porcentaje_manchas",
     ]
+    nombres += [
+        "sana_matiz_coseno", "sana_matiz_seno", "fruta_matiz_coseno", "fruta_matiz_seno",
+        "sana_lab_L", "sana_lab_a", "sana_lab_b", "sana_lab_desv_a", "sana_lab_desv_b",
+        "sana_lab_mediana_a", "sana_lab_mediana_b",
+    ]
+    nombres += [f"sana_hist_matiz_{i}" for i in range(BINS_MATIZ)]
+    nombres += ["circularidad", "extension", "excentricidad"]
+    nombres += ["textura_media", "textura_desv", "laplaciano_medio"]
+    total_bordes = CELDAS_POR_LADO_BORDES * CELDAS_POR_LADO_BORDES * DIRECCIONES_BORDES
+    nombres += [f"bordes_{i}" for i in range(total_bordes)]
     return nombres
 
 
-def extraer_caracteristicas(imagen_hsv, mascara_fruta, contornos_fruta, porcentaje_manchas):
+def _caracteristicas_color_general(imagen_hsv, mascara_fruta, contornos_fruta, porcentaje_manchas):
     """
-    Construye el vector numérico que "ve" la red neuronal.
-
-    - Histogramas H, S, V: describen la DISTRIBUCIÓN de colores de la fruta
-      (la naranja es casi toda naranja, el banano amarillo, la manzana roja/verde).
-    - Medias y desviaciones de H, S, V: resumen el color típico y qué tan
-      uniforme es.
-    - Relación de aspecto: el banano es alargado (lejos de 1); manzanas y
-      naranjas son casi redondas (cerca de 1).
-    - Solidez (área / área de la envolvente convexa): el banano es curvo
-      (solidez menor); una naranja redonda tiene solidez cercana a 1.
+    Bloque A (44 números, la versión original):
+    - Histogramas H, S, V: DISTRIBUCIÓN de colores de la fruta.
+    - Medias y desviaciones de H, S, V: color típico y qué tan uniforme es.
+    - Relación de aspecto: el banano es alargado (lejos de 1).
+    - Solidez (área / envolvente convexa): el banano es curvo (solidez menor).
     - Fracción de área y porcentaje de manchas: contexto adicional.
     """
     matiz, saturacion, brillo = cv2.split(imagen_hsv)
@@ -368,7 +398,6 @@ def extraer_caracteristicas(imagen_hsv, mascara_fruta, contornos_fruta, porcenta
     medias = pixeles_fruta.mean(axis=0) / np.array([180, 255, 255])
     desviaciones = pixeles_fruta.std(axis=0) / np.array([180, 255, 255])
 
-    # Usamos el contorno más grande para describir la forma.
     contorno_principal = max(contornos_fruta, key=cv2.contourArea)
     (_, _), (lado_a, lado_b), _ = cv2.minAreaRect(contorno_principal)
     relacion_aspecto = max(lado_a, lado_b) / max(min(lado_a, lado_b), 1.0)
@@ -379,12 +408,147 @@ def extraer_caracteristicas(imagen_hsv, mascara_fruta, contornos_fruta, porcenta
 
     fraccion_area = np.count_nonzero(mascara_fruta) / mascara_fruta.size
 
-    forma_y_manchas = np.array([
-        relacion_aspecto, solidez, fraccion_area, porcentaje_manchas / 100.0,
+    forma_y_manchas = np.array([relacion_aspecto, solidez, fraccion_area, porcentaje_manchas / 100.0])
+    return np.concatenate([hist_matiz, hist_saturacion, hist_brillo, medias, desviaciones, forma_y_manchas])
+
+
+def _caracteristicas_cascara_sana(imagen_bgr, imagen_hsv, mascara_fruta, mascara_manchas):
+    """
+    Bloque B (29 números): el color de la parte que NO tiene manchas.
+
+    - Matiz como ángulo (coseno y seno): el matiz es circular, el rojo está
+      en 0 y también en 179. Promediar números daría ~90 (verde) para una
+      manzana roja; promediar el ángulo da correctamente "rojo".
+    - Espacio Lab: 'a' mide rojo-verde y 'b' amarillo-azul. Naranja = a y b
+      altos; banano = b alto con a cercano a 0; manzana roja = a muy alto.
+    - Histograma de matiz solo de la cáscara sana.
+    """
+    matiz = imagen_hsv[:, :, 0]
+    saturacion = imagen_hsv[:, :, 1]
+    dentro_de_fruta = mascara_fruta > 0
+    cascara_sana = dentro_de_fruta & (mascara_manchas == 0)
+    if np.count_nonzero(cascara_sana) < 50:  # fruta casi toda podrida
+        cascara_sana = dentro_de_fruta
+
+    angulo_sana = matiz[cascara_sana].astype(np.float32) * 2 * np.pi / 180
+    peso_color = saturacion[cascara_sana].astype(np.float32) / 255 + 1e-6
+    angulo_fruta = matiz[dentro_de_fruta].astype(np.float32) * 2 * np.pi / 180
+    matiz_circular = [
+        np.average(np.cos(angulo_sana), weights=peso_color), np.average(np.sin(angulo_sana), weights=peso_color),
+        np.cos(angulo_fruta).mean(), np.sin(angulo_fruta).mean(),
+    ]
+
+    imagen_lab = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    canal_l = imagen_lab[:, :, 0][cascara_sana]
+    canal_a = imagen_lab[:, :, 1][cascara_sana] - 128
+    canal_b = imagen_lab[:, :, 2][cascara_sana] - 128
+    color_lab = [
+        canal_l.mean() / 255, canal_a.mean() / 128, canal_b.mean() / 128,
+        canal_a.std() / 128, canal_b.std() / 128,
+        np.median(canal_a) / 128, np.median(canal_b) / 128,
+    ]
+
+    mascara_sana = np.where(cascara_sana, 255, 0).astype(np.uint8)
+    hist_matiz_sana = _histograma_normalizado(matiz, mascara_sana, BINS_MATIZ, 180)
+    return np.concatenate([matiz_circular, color_lab, hist_matiz_sana])
+
+
+def _caracteristicas_forma(contornos_fruta):
+    """
+    Bloque C (3 números):
+    - Circularidad = 4π·área / perímetro². Un círculo perfecto da 1.
+    - Extensión = área / área del rectángulo que la encierra.
+    - Excentricidad de la elipse ajustada: 0 = círculo, cerca de 1 = alargada.
+    """
+    contorno = max(contornos_fruta, key=cv2.contourArea)
+    area = cv2.contourArea(contorno)
+    perimetro = cv2.arcLength(contorno, True)
+    circularidad = 4 * np.pi * area / max(perimetro * perimetro, 1)
+    _, _, ancho, alto = cv2.boundingRect(contorno)
+    extension = area / max(ancho * alto, 1)
+    excentricidad = 0.0
+    if len(contorno) >= 5:  # fitEllipse necesita al menos 5 puntos
+        (_, _), (eje_a, eje_b), _ = cv2.fitEllipse(contorno)
+        excentricidad = np.sqrt(max(0.0, 1 - (min(eje_a, eje_b) / max(eje_a, eje_b, 1)) ** 2))
+    return np.array([circularidad, extension, excentricidad])
+
+
+def _caracteristicas_textura(imagen_bgr, mascara_fruta, mapa_textura):
+    """
+    Bloque D (3 números): rugosidad del INTERIOR de la fruta (se erosiona la
+    máscara para no medir el contorno). Laplaciano = cambios bruscos de brillo,
+    alto en la cáscara porosa de la naranja.
+    """
+    interior = cv2.erode(mascara_fruta, np.ones((EROSION_TEXTURA, EROSION_TEXTURA), np.uint8)) > 0
+    if np.count_nonzero(interior) < 50:
+        interior = mascara_fruta > 0
+    gris = cv2.cvtColor(imagen_bgr, cv2.COLOR_BGR2GRAY)
+    laplaciano = cv2.Laplacian(gris, cv2.CV_32F)
+    return np.array([
+        mapa_textura[interior].mean() / 50, mapa_textura[interior].std() / 50,
+        np.abs(laplaciano[interior]).mean() / 50,
     ])
 
+
+def recortar_fruta_cuadrada(imagen_bgr, mascara_fruta, contornos_fruta):
+    """Recorte cuadrado centrado en la fruta, con el fondo pintado de blanco."""
+    contorno = max(contornos_fruta, key=cv2.contourArea)
+    x, y, ancho, alto = cv2.boundingRect(contorno)
+    lado = max(ancho, alto)
+    centro_x, centro_y = x + ancho // 2, y + alto // 2
+    lienzo = np.full((lado, lado, 3), 255, np.uint8)
+    solo_fruta = imagen_bgr.copy()
+    solo_fruta[mascara_fruta == 0] = 255
+
+    x0, y0 = centro_x - lado // 2, centro_y - lado // 2
+    x_ini, y_ini = max(x0, 0), max(y0, 0)
+    x_fin, y_fin = min(x0 + lado, imagen_bgr.shape[1]), min(y0 + lado, imagen_bgr.shape[0])
+    lienzo[y_ini - y0:y_fin - y0, x_ini - x0:x_fin - x0] = solo_fruta[y_ini:y_fin, x_ini:x_fin]
+    return lienzo
+
+
+def _histograma_de_bordes(recorte_bgr):
+    """
+    Bloque E (144 números): HOG simplificado (Histograma de Gradientes Orientados).
+
+    1. Sobel calcula, en cada píxel, cuánto cambia el brillo en x y en y.
+    2. Con eso se obtiene la fuerza del borde (magnitud) y su dirección (0-180°).
+    3. En cada celda de 16x16 px se suma la fuerza de los bordes por dirección.
+    Una naranja da bordes en TODAS las direcciones (círculo); un banano, bordes
+    largos casi paralelos. Así la red "ve" la silueta aunque el color engañe.
+    """
+    gris = cv2.cvtColor(recorte_bgr, cv2.COLOR_BGR2GRAY)
+    gris = cv2.resize(gris, (LADO_RECORTE_BORDES, LADO_RECORTE_BORDES), interpolation=cv2.INTER_AREA)
+    gris = gris.astype(np.float32)
+    gradiente_x = cv2.Sobel(gris, cv2.CV_32F, 1, 0, ksize=3)
+    gradiente_y = cv2.Sobel(gris, cv2.CV_32F, 0, 1, ksize=3)
+    magnitud = np.hypot(gradiente_x, gradiente_y)
+    direccion = np.degrees(np.arctan2(gradiente_y, gradiente_x)) % 180
+    grados_por_direccion = 180 / DIRECCIONES_BORDES
+    indice_direccion = np.minimum((direccion / grados_por_direccion).astype(int), DIRECCIONES_BORDES - 1)
+
+    lado_celda = LADO_RECORTE_BORDES // CELDAS_POR_LADO_BORDES
+    histogramas = []
+    for fila in range(CELDAS_POR_LADO_BORDES):
+        for columna in range(CELDAS_POR_LADO_BORDES):
+            celda = (slice(fila * lado_celda, (fila + 1) * lado_celda),
+                     slice(columna * lado_celda, (columna + 1) * lado_celda))
+            histograma = np.bincount(indice_direccion[celda].ravel(), weights=magnitud[celda].ravel(),
+                                     minlength=DIRECCIONES_BORDES)
+            histogramas.append(histograma / (np.linalg.norm(histograma) + 1e-6))
+    return np.concatenate(histogramas)
+
+
+def extraer_caracteristicas(imagen_bgr, imagen_hsv, mascara_fruta, contornos_fruta,
+                            mascara_manchas, mapa_textura, porcentaje_manchas):
+    """Construye el vector de 223 números que "ve" la red neuronal (bloques A-E)."""
+    recorte = recortar_fruta_cuadrada(imagen_bgr, mascara_fruta, contornos_fruta)
     return np.concatenate([
-        hist_matiz, hist_saturacion, hist_brillo, medias, desviaciones, forma_y_manchas,
+        _caracteristicas_color_general(imagen_hsv, mascara_fruta, contornos_fruta, porcentaje_manchas),
+        _caracteristicas_cascara_sana(imagen_bgr, imagen_hsv, mascara_fruta, mascara_manchas),
+        _caracteristicas_forma(contornos_fruta),
+        _caracteristicas_textura(imagen_bgr, mascara_fruta, mapa_textura),
+        _histograma_de_bordes(recorte),
     ]).astype(np.float32)
 
 
@@ -459,7 +623,8 @@ def analizar_imagen(origen, incluir_imagen_anotada=True):
     Analiza una foto completa.
 
     Parámetros:
-        origen: ruta del archivo (str/Path) o bytes de la imagen.
+        origen: ruta del archivo (str/Path), bytes de la imagen o un arreglo
+            numpy BGR ya cargado (lo usa el aumento de datos al entrenar).
         incluir_imagen_anotada: si es False se omite el base64 (más rápido
             al entrenar con cientos de fotos).
 
@@ -490,7 +655,8 @@ def analizar_imagen(origen, incluir_imagen_anotada=True):
     mascara_manchas = calcular_mascara_manchas(imagen_hsv, mascara_fruta, mapa_textura)
     porcentaje_manchas = calcular_porcentaje_manchas(mascara_manchas, mascara_fruta)
     caracteristicas = extraer_caracteristicas(
-        imagen_hsv, mascara_fruta, contornos_fruta, porcentaje_manchas
+        imagen_bgr, imagen_hsv, mascara_fruta, contornos_fruta,
+        mascara_manchas, mapa_textura, porcentaje_manchas,
     )
 
     imagen_anotada = ""

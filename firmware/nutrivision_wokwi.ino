@@ -11,16 +11,19 @@
  * ----------------------------------------------------------------------------
  *  ¿Qué hace?
  *    1. Pesa la fruta (celda de carga + HX711) y lee el gas (MQ-135, en Wokwi
- *       un potenciómetro en GPIO34).
- *    2. Cada 2 s (o a los 0,8 s si el peso o el gas cambian bastante) envía
- *       la telemetría al servidor Flask por HTTP REST
- *       (POST /api/esp32/sincronizar) y recibe la fruta reconocida por la
- *       red neuronal, el % de manchas y los comandos remotos.
- *    3. Calcula calorías, azúcares y el estado (FRESCA / MADURA / SOBREMADURA)
+ *       un potenciómetro en GPIO34) cada 100 ms, SIN bloquear el loop.
+ *    2. TIEMPO REAL por MQTT (broker público HiveMQ): publica la telemetría
+ *       apenas cambia (máx. ~7 veces/s, mínimo 1 vez/s) y recibe AL INSTANTE
+ *       la fruta reconocida por la red neuronal y los comandos remotos que
+ *       se pulsan en la web o en el bot de Telegram (~0,2 s).
+ *    3. Respaldo HTTP: si el broker MQTT no responde, sincroniza cada 2 s con
+ *       POST /api/esp32/sincronizar (el método de la versión anterior).
+ *    4. Calcula calorías, azúcares y el estado (FRESCA / MADURA / SOBREMADURA)
  *       con las MISMAS reglas que usa el servidor.
- *    4. Muestra todo en la OLED, colorea el LED RGB, suena el buzzer y, en
- *       SOBREMADURA, envía una alerta a Telegram (una sola vez por evento).
- *    5. Respaldo sin servidor: por el monitor serial se puede escribir
+ *    5. Muestra todo en la OLED, colorea el LED RGB, suena el buzzer y, en
+ *       SOBREMADURA, publica la alerta (una sola vez por evento): el bot de
+ *       Telegram del servidor la reenvía al celular con foto y datos.
+ *    6. Respaldo sin servidor: por el monitor serial se puede escribir
  *       1 (Manzana), 2 (Banano), 3 (Naranja) o un JSON
  *       {"fruta":"Banano","manchas":40.0}
  * ============================================================================
@@ -34,17 +37,32 @@
 #include <Adafruit_SSD1306.h>
 #include <HX711.h>
 #include <ArduinoJson.h>
-#include <UniversalTelegramBot.h>
+#include <PubSubClient.h>          // Cliente MQTT (tiempo real)
+#include <UniversalTelegramBot.h>  // Opcional: alerta directa ESP32 -> Telegram
 
 // ============================================================================
 //  1. CONFIGURACIÓN DEL USUARIO
-//     La URL ya apunta al servidor desplegado en Render. Para recibir alertas
-//     en Telegram, reemplace el token y el chat ID SOLO en la copia de Wokwi
-//     (nunca en el repositorio público).
+//     La URL ya apunta al servidor desplegado en Render (respaldo HTTP).
+//     Las alertas a Telegram las envía el BOT del servidor (bot_telegram.py):
+//     así el token nunca queda escrito en el firmware. Solo si se quiere que
+//     el ESP32 escriba DIRECTO a Telegram, se reemplazan el token y el chat ID
+//     en la copia de Wokwi (nunca en el repositorio público).
 // ============================================================================
 constexpr const char* URL_SERVIDOR = "https://nutrivision-iot.onrender.com/api/esp32/sincronizar";
 constexpr const char* TOKEN_BOT_TELEGRAM = "TU_TOKEN_DE_BOTFATHER";
 constexpr const char* ID_CHAT_TELEGRAM = "TU_CHAT_ID";
+
+// MQTT: broker público (no necesita cuenta). Puerto 1883 = MQTT sin cifrar,
+// el que permite la red Wokwi-GUEST. El PREFIJO debe ser IGUAL al de
+// canal_mqtt.py (variable MQTT_PREFIJO): funciona como "nombre del canal".
+constexpr const char* BROKER_MQTT = "broker.hivemq.com";
+constexpr uint16_t PUERTO_MQTT = 1883;
+#define PREFIJO_MQTT "utp/nutrivision-iot/gomez-guapacha"
+constexpr const char* TEMA_TELEMETRIA = PREFIJO_MQTT "/telemetria";  // ESP32 -> servidor y web
+constexpr const char* TEMA_VISION = PREFIJO_MQTT "/vision";          // servidor -> ESP32
+constexpr const char* TEMA_COMANDOS = PREFIJO_MQTT "/comandos";      // web/Telegram -> ESP32
+constexpr const char* TEMA_ALERTAS = PREFIJO_MQTT "/alertas";        // ESP32 -> bot de Telegram
+constexpr const char* TEMA_PRESENCIA = PREFIJO_MQTT "/presencia";    // "online" / "offline"
 
 // Red Wi-Fi abierta que ofrece el simulador Wokwi (con salida a internet).
 constexpr const char* NOMBRE_RED_WIFI = "Wokwi-GUEST";
@@ -93,7 +111,10 @@ constexpr uint8_t PIN_BUZZER = 23;
 //  3. PARÁMETROS DE MEDICIÓN Y UMBRALES (idénticos a reglas_estado.py)
 // ============================================================================
 constexpr float FACTOR_ESCALA_WOKWI = 0.42f;      // Propio de Wokwi; calibrar con masas patrón en hardware real.
-constexpr uint8_t MUESTRAS_PROMEDIO_HX711 = 5;    // Promediar 5 lecturas atenúa el ruido y las vibraciones.
+// Media móvil de 5 lecturas: atenúa el ruido igual que get_units(5), pero
+// sin bloquear: se toma UNA muestra cuando el HX711 está listo y se promedia
+// con las 4 anteriores. (get_units(5) congelaba el loop ~0,5 s.)
+constexpr uint8_t MUESTRAS_PROMEDIO_HX711 = 5;
 constexpr uint8_t MUESTRAS_TARA_INICIAL = 10;
 
 constexpr uint8_t RESOLUCION_ADC_BITS = 12;       // Códigos de 0 a 4095.
@@ -109,8 +130,19 @@ constexpr float UMBRAL_MANCHAS_MADURA = 35.0f;
 constexpr float UMBRAL_MANCHAS_MADURA_BANANO = 52.0f;
 
 // Tiempos no bloqueantes con millis(): el loop nunca se detiene esperando.
-constexpr unsigned long INTERVALO_SENSORES_MS = 500;
-// Sincronización con Render:
+constexpr unsigned long INTERVALO_SENSORES_MS = 100;
+constexpr unsigned long INTERVALO_PANTALLA_MS = 250;
+// Telemetría MQTT: se publica en cuanto el peso cambia > 1 g o el gas > 15
+// ADC (como máximo cada 150 ms) y, aunque nada cambie, 1 vez por segundo
+// como "latido" para que el servidor sepa que el ESP32 sigue vivo.
+constexpr unsigned long INTERVALO_MINIMO_MQTT_MS = 150;
+constexpr unsigned long INTERVALO_LATIDO_MQTT_MS = 1000;
+constexpr float CAMBIO_PESO_MQTT_G = 1.0f;
+constexpr int CAMBIO_GAS_MQTT_ADC = 15;
+constexpr unsigned long INTERVALO_REINTENTO_MQTT_MS = 3000;
+constexpr uint16_t SEGUNDOS_KEEPALIVE_MQTT = 10;  // sin latido en ~15 s el broker publica "offline"
+constexpr uint16_t TAMANO_BUFFER_MQTT = 512;
+// Respaldo HTTP con Render (solo si MQTT no está conectado):
 //   - Normal: cada 2 s.
 //   - Rápida: si el peso cambia más de 5 g o el gas más de 80 ADC respecto al
 //     último envío, se envía antes, pero nunca con menos de 0,8 s entre envíos
@@ -189,8 +221,18 @@ struct EstadoSistema {
   unsigned long inicioPruebaLedMs = 0;
   PitidoBuzzer buzzer;
 
+  // Media móvil del peso (lectura no bloqueante del HX711)
+  float muestrasPeso[MUESTRAS_PROMEDIO_HX711] = {0};
+  uint8_t indiceMuestraPeso = 0;
+  uint8_t muestrasPesoValidas = 0;
+
   // Comunicación
   bool servidorConfigurado = false;
+  long ultimaVersionVision = -1;          // versión del análisis recibido por MQTT
+  float ultimoPesoPublicadoMqtt = -1.0f;
+  int ultimoGasPublicadoMqtt = -1;
+  unsigned long ultimaPublicacionMqttMs = 0;
+  unsigned long ultimoIntentoMqttMs = 0;
   bool ultimaSincronizacionExitosa = false;
   float ultimoPesoEnviado = 0.0f;         // Para el disparo rápido por cambios.
   uint16_t ultimoGasEnviado = 0;
@@ -207,6 +249,8 @@ HX711 balanza;
 Adafruit_SSD1306 pantalla(ANCHO_OLED, ALTO_OLED, &Wire, -1);
 WiFiClientSecure clienteTelegram;
 UniversalTelegramBot botTelegram(TOKEN_BOT_TELEGRAM, clienteTelegram);
+WiFiClient clienteRedMqtt;                 // TCP simple (puerto 1883)
+PubSubClient clienteMqtt(clienteRedMqtt);
 
 // ============================================================================
 //  6. FUNCIONES AUXILIARES
@@ -323,10 +367,12 @@ void actualizarLed() {
 }
 
 // ---------------------------------------------------------------- Telegram
+/** Opcional: el ESP32 escribe DIRECTO a Telegram. Por defecto está apagado
+ *  (token sin configurar) porque el bot del servidor ya envía la alerta con
+ *  foto, y este envío HTTPS bloquea el loop unos segundos. */
 void enviarAlertaTelegram() {
   if (textoTieneMarcador(TOKEN_BOT_TELEGRAM, "TU_TOKEN")) {
-    Serial.println(F("[Telegram] Sin token configurado: alerta mostrada solo por serial."));
-    return;
+    return;  // Modo normal: la alerta viaja por MQTT al bot del servidor.
   }
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println(F("[Telegram] Sin Wi-Fi: no se pudo enviar la alerta."));
@@ -361,6 +407,8 @@ void ejecutarComandoRemoto(const String& comando) {
   Serial.printf("[Comando remoto] %s\n", comando.c_str());
   if (comando == "tara") {
     balanza.tare(MUESTRAS_PROMEDIO_HX711);  // El peso actual pasa a ser el nuevo cero.
+    estado.muestrasPesoValidas = 0;          // La media móvil arranca de nuevo desde 0 g.
+    estado.pesoGramos = 0.0f;
   } else if (comando == "buzzer") {
     emitirPitido(FRECUENCIA_PRUEBA_HZ, DURACION_PITIDO_PRUEBA_MS);
   } else if (comando == "probar_led") {
@@ -442,17 +490,129 @@ void leerComandosSerial() {
   }
 }
 
-/** Cada 500 ms: peso (promedio de 5 muestras) y gas (ADC de 12 bits). */
+/** Media móvil: guarda la muestra nueva en un buffer circular y promedia. */
+float agregarMuestraPeso(float muestraGramos) {
+  estado.muestrasPeso[estado.indiceMuestraPeso] = muestraGramos;
+  estado.indiceMuestraPeso = (estado.indiceMuestraPeso + 1) % MUESTRAS_PROMEDIO_HX711;
+  if (estado.muestrasPesoValidas < MUESTRAS_PROMEDIO_HX711) {
+    estado.muestrasPesoValidas++;
+  }
+  float suma = 0.0f;
+  for (uint8_t i = 0; i < estado.muestrasPesoValidas; i++) {
+    suma += estado.muestrasPeso[i];
+  }
+  return suma / estado.muestrasPesoValidas;
+}
+
+/** Cada 100 ms: peso (media móvil de 5 muestras) y gas (ADC de 12 bits).
+ *  is_ready() evita esperar: si el HX711 aún no tiene dato, se usa el anterior. */
 void leerSensores() {
   if (!tocaEjecutar(estado.ultimaLecturaSensoresMs, INTERVALO_SENSORES_MS)) {
     return;
   }
   if (balanza.is_ready()) {
-    estado.pesoGramos = max(0.0f, balanza.get_units(MUESTRAS_PROMEDIO_HX711));
+    estado.pesoGramos = max(0.0f, agregarMuestraPeso(balanza.get_units(1)));
   }
   estado.gasAdc = analogRead(PIN_MQ135_AO);
   // Voltaje en el pin del ESP32 (después del divisor en el prototipo real).
   estado.voltajeAdc = estado.gasAdc * VOLTAJE_REFERENCIA_ADC / VALOR_MAXIMO_ADC;
+}
+
+// ---------------------------------------------------------------- MQTT
+/** Se ejecuta cuando llega un mensaje a un tema suscrito (visión o comandos). */
+void alRecibirMensajeMqtt(char* tema, byte* contenido, unsigned int longitud) {
+  JsonDocument mensaje;
+  if (deserializeJson(mensaje, reinterpret_cast<const char*>(contenido), longitud)) {
+    Serial.println(F("[MQTT] Mensaje JSON invalido: ignorado."));
+    return;
+  }
+  if (strcmp(tema, TEMA_COMANDOS) == 0) {
+    ejecutarComandoRemoto(mensaje["comando"] | "");
+    return;
+  }
+  if (strcmp(tema, TEMA_VISION) == 0) {
+    // Se aplica solo si es un análisis NUEVO (versión distinta): así una fruta
+    // elegida a mano por el serial no se sobrescribe con un mensaje repetido.
+    const long version = mensaje["version"] | 0L;
+    if (version != estado.ultimaVersionVision) {
+      estado.ultimaVersionVision = version;
+      aplicarDatosDeVision(mensaje["fruta"] | "Ninguna", mensaje["porcentaje_manchas"] | 0.0f, "MQTT");
+    }
+  }
+}
+
+/** Conecta al broker sin trabar el loop: si falla, reintenta en 3 s. */
+void mantenerMqtt() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  if (clienteMqtt.connected()) {
+    clienteMqtt.loop();  // Atiende los mensajes entrantes y el keepalive.
+    return;
+  }
+  if (!tocaEjecutar(estado.ultimoIntentoMqttMs, INTERVALO_REINTENTO_MQTT_MS)) {
+    return;
+  }
+  // Id único: en Wokwi todas las placas tienen la MISMA MAC, por eso se agrega
+  // un número aleatorio. Si dos clientes usan el mismo id, el broker expulsa a uno.
+  const String idCliente = "nutrivision-esp32-" + String(esp_random() & 0xFFFFFF, HEX);
+  // "Última voluntad" (LWT): si el ESP32 se cae, el broker publica "offline"
+  // en su nombre y el servidor lo sabe al instante.
+  const bool conectado = clienteMqtt.connect(idCliente.c_str(), nullptr, nullptr,
+                                             TEMA_PRESENCIA, 1, true, "offline");
+  if (!conectado) {
+    Serial.printf("[MQTT] Sin conexion con el broker (estado %d). Respaldo HTTP activo.\n", clienteMqtt.state());
+    return;
+  }
+  clienteMqtt.publish(TEMA_PRESENCIA, "online", true);
+  clienteMqtt.subscribe(TEMA_VISION, 1);
+  clienteMqtt.subscribe(TEMA_COMANDOS, 1);
+  estado.ultimaPublicacionMqttMs = 0;  // Publica la primera lectura de inmediato.
+  Serial.println(F("[MQTT] Conectado: telemetria en tiempo real."));
+}
+
+/** Publica peso, gas y estado: en cuanto cambian o, como mínimo, 1 vez/s. */
+void publicarTelemetriaMqtt() {
+  if (!clienteMqtt.connected()) {
+    return;
+  }
+  const unsigned long transcurridoMs = millis() - estado.ultimaPublicacionMqttMs;
+  const bool cambioPeso = fabsf(estado.pesoGramos - estado.ultimoPesoPublicadoMqtt) > CAMBIO_PESO_MQTT_G;
+  const bool cambioGas = abs(static_cast<int>(estado.gasAdc) - estado.ultimoGasPublicadoMqtt) > CAMBIO_GAS_MQTT_ADC;
+  const bool hayCambio = cambioPeso || cambioGas || estado.estadoActual != estado.estadoAnterior;
+  const bool tocaPorCambio = hayCambio && transcurridoMs >= INTERVALO_MINIMO_MQTT_MS;
+  if (!tocaPorCambio && transcurridoMs < INTERVALO_LATIDO_MQTT_MS) {
+    return;
+  }
+  JsonDocument telemetria;
+  telemetria["peso_gramos"] = roundf(estado.pesoGramos * 10.0f) / 10.0f;
+  telemetria["gas_adc"] = estado.gasAdc;
+  telemetria["voltaje_adc"] = roundf(estado.voltajeAdc * 1000.0f) / 1000.0f;
+  telemetria["estado_esp32"] = nombreEstado(estado.estadoActual);
+  telemetria["alerta_enviada"] = estado.alertaEnviada;
+  telemetria["fruta"] = estado.frutaDetectada;
+  char cuerpo[TAMANO_BUFFER_MQTT];
+  const size_t longitud = serializeJson(telemetria, cuerpo, sizeof(cuerpo));
+  clienteMqtt.publish(TEMA_TELEMETRIA, reinterpret_cast<const uint8_t*>(cuerpo), longitud, false);
+  estado.ultimaPublicacionMqttMs = millis();
+  estado.ultimoPesoPublicadoMqtt = estado.pesoGramos;
+  estado.ultimoGasPublicadoMqtt = estado.gasAdc;
+}
+
+/** Avisa al bot de Telegram del servidor que el ESP32 activó la alarma. */
+void publicarAlertaMqtt() {
+  if (!clienteMqtt.connected()) {
+    return;
+  }
+  JsonDocument alerta;
+  alerta["fruta"] = estado.frutaDetectada;
+  alerta["peso_gramos"] = roundf(estado.pesoGramos * 10.0f) / 10.0f;
+  alerta["gas_adc"] = estado.gasAdc;
+  alerta["porcentaje_manchas"] = estado.porcentajeManchas;
+  alerta["estado"] = "SOBREMADURA";
+  char cuerpo[TAMANO_BUFFER_MQTT];
+  const size_t longitud = serializeJson(alerta, cuerpo, sizeof(cuerpo));
+  clienteMqtt.publish(TEMA_ALERTAS, reinterpret_cast<const uint8_t*>(cuerpo), longitud, false);
 }
 
 /** true si el peso o el gas cambiaron lo suficiente desde el último envío. */
@@ -472,10 +632,11 @@ bool tocaSincronizar() {
   return transcurridoMs >= INTERVALO_MINIMO_SINCRONIZACION_MS && hayCambioImportanteEnSensores();
 }
 
-/** POST con la telemetría; aplica la visión y los comandos. */
+/** RESPALDO HTTP: POST con la telemetría; aplica la visión y los comandos.
+ *  Solo se usa si MQTT está caído (con MQTT todo llega en tiempo real). */
 void sincronizarConServidor() {
   mantenerWifi();
-  if (!estado.servidorConfigurado || WiFi.status() != WL_CONNECTED) {
+  if (!estado.servidorConfigurado || WiFi.status() != WL_CONNECTED || clienteMqtt.connected()) {
     return;
   }
   // Si hay un pitido en curso (máx. 0,25 s) se espera a que termine, para no
@@ -602,14 +763,26 @@ void controlarActuadores() {
   if (estado.alertaPendiente) {
     estado.alertaPendiente = false;
     mostrarAlertaPorSerial();
-    enviarAlertaTelegram();
+    publicarAlertaMqtt();    // El bot del servidor la reenvía a Telegram.
+    enviarAlertaTelegram();  // Solo si se configuró el token en el firmware.
   }
 }
 
-/** Redibuja la OLED con la última lectura (cada 500 ms, junto a los sensores). */
+/** Texto de conexión de la esquina de la OLED. */
+const __FlashStringHelper* textoConexion() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return F("SinWiFi");
+  }
+  if (clienteMqtt.connected()) {
+    return F("MQTT");
+  }
+  return estado.ultimaSincronizacionExitosa ? F("HTTP") : F("WiFi");
+}
+
+/** Redibuja la OLED con la última lectura (cada 250 ms). */
 void actualizarPantallaOLED() {
   static unsigned long ultimoDibujoMs = 0;
-  if (!tocaEjecutar(ultimoDibujoMs, INTERVALO_SENSORES_MS)) {
+  if (!tocaEjecutar(ultimoDibujoMs, INTERVALO_PANTALLA_MS)) {
     return;
   }
   pantalla.clearDisplay();
@@ -619,7 +792,7 @@ void actualizarPantallaOLED() {
   pantalla.setCursor(0, 0);
   pantalla.print(F("NutriVision"));
   pantalla.setCursor(86, 0);
-  pantalla.print(WiFi.status() != WL_CONNECTED ? F("SinWiFi") : (estado.ultimaSincronizacionExitosa ? F("Online") : F("WiFi")));
+  pantalla.print(textoConexion());
   pantalla.drawFastHLine(0, 10, ANCHO_OLED, SSD1306_WHITE);
 
   if (estado.estadoActual == EstadoFruta::Espera) {
@@ -680,6 +853,12 @@ void setup() {
 
   conectarWifi();
   clienteTelegram.setCACert(TELEGRAM_CERTIFICATE_ROOT);
+  clienteMqtt.setServer(BROKER_MQTT, PUERTO_MQTT);
+  clienteMqtt.setCallback(alRecibirMensajeMqtt);
+  clienteMqtt.setBufferSize(TAMANO_BUFFER_MQTT);
+  clienteMqtt.setKeepAlive(SEGUNDOS_KEEPALIVE_MQTT);
+  clienteMqtt.setSocketTimeout(3);  // Si el broker no responde, no trabar el loop más de 3 s.
+  mantenerMqtt();
   estado.servidorConfigurado = !textoTieneMarcador(URL_SERVIDOR, "TU-APP");
   if (!estado.servidorConfigurado) {
     Serial.println(F("[HTTP] URL_SERVIDOR sin configurar: modo respaldo por monitor serial."));
@@ -690,8 +869,10 @@ void setup() {
 void loop() {
   leerComandosSerial();
   leerSensores();
-  sincronizarConServidor();
+  mantenerMqtt();             // Recibe visión y comandos al instante.
+  sincronizarConServidor();   // Respaldo HTTP (solo si MQTT está caído).
   calcularNutrientesYEstado();
+  publicarTelemetriaMqtt();   // Después de calcular: lleva el estado actualizado.
   controlarActuadores();
   actualizarPantallaOLED();
 }

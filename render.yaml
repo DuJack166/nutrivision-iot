@@ -6,7 +6,21 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    # Un solo proceso: el estado del sistema vive en memoria y debe ser
-    # compartido por el navegador y el ESP32.
-    startCommand: gunicorn --workers 1 --threads 4 app:app
+    # Un solo proceso: el estado del sistema, el canal MQTT y el bot de
+    # Telegram viven en memoria y deben ser únicos.
+    startCommand: gunicorn --workers 1 --threads 8 app:app
     healthCheckPath: /api/metricas
+    envVars:
+      # Secretos: se escriben a mano en Render > Environment (sync: false).
+      - key: TELEGRAM_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: TELEGRAM_REPORT_KEY
+        sync: false
+      - key: TELEGRAM_NOTIFICACIONES
+        value: todas
+      - key: TELEGRAM_RECORDATORIOS_DEMO
+        value: "1"
+      - key: MQTT_PREFIJO
+        value: utp/nutrivision-iot/gomez-guapacha
