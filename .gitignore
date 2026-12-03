@@ -11,6 +11,9 @@ __pycache__/
 .DS_Store
 .playwright-mcp/
 
+# Carpeta de trabajo personal (notas, capturas de pruebas y respaldos)
+.claude/
+
 # Documentos de entrega de la universidad (privados)
 docs/
 
@@ -21,3 +24,6 @@ docs/
 
 # Copia descomprimida del zip del compañero (ya integrada al proyecto)
 nutrivision-iot-main-copia/
+
+# Ajustes locales del editor
+.vscode/

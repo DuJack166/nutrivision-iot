@@ -38,7 +38,6 @@
   <nav class="pestanas" role="tablist">
     <button class="pestana activa" data-pestana="panel" role="tab">Panel en vivo</button>
     <button class="pestana" data-pestana="galeria" role="tab">Galería del dataset</button>
-    <button class="pestana" data-pestana="sustentacion" role="tab">Sustentación</button>
   </nav>
 
   <div class="cabecera-derecha">
@@ -174,6 +173,10 @@
           <svg viewBox="0 0 24 24"><path d="M3 18h18M6 18l2-8h8l2 8M12 10V5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
           Tara remota
         </button>
+        <button class="boton-control" data-comando="quitar_tara" title="Vuelve al cero original de la báscula">
+          <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          Quitar tara
+        </button>
         <button class="boton-control" data-comando="buzzer">
           <svg viewBox="0 0 24 24"><path d="M5 9v6h4l5 4V5L9 9zM17 9a4 4 0 0 1 0 6M19.5 6.5a8 8 0 0 1 0 11" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
           Probar buzzer
@@ -182,7 +185,7 @@
           <svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9V16h7v-2.1A6 6 0 0 0 12 3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
           Probar LED
         </button>
-        <button class="boton-control" data-comando="reiniciar_alerta">
+        <button class="boton-control ancho-completo" data-comando="reiniciar_alerta">
           <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
           Reiniciar alerta
         </button>
@@ -229,87 +232,6 @@
   <div id="rejilla-galeria" class="rejilla-galeria"></div>
 </section>
 
-<!-- ============================ SUSTENTACIÓN ============================ -->
-<section id="vista-sustentacion" class="vista">
-  <div class="sustentacion">
-
-    <header class="sus-encabezado">
-      <p class="sobretitulo">Entregas 3 y 4 · Laboratorio de Electrónica Digital · UTP</p>
-      <h2>Validación del prototipo NutriVision</h2>
-      <p>Todas las cifras de esta pestaña se calculan en vivo: las métricas de la red neuronal salen de <code>metricas_modelo.json</code> y la tabla de error se recalcula con cada prueba ejecutada en el panel.</p>
-    </header>
-
-    <div class="kpis" id="kpis-modelo"></div>
-
-    <div class="sus-doble">
-      <article class="tarjeta">
-        <div class="tarjeta-titulo"><h3>Desempeño por fruta (105 fotos no vistas)</h3></div>
-        <table class="tabla" id="tabla-por-fruta"></table>
-        <p class="nota" id="nota-modelo"></p>
-      </article>
-      <article class="tarjeta">
-        <div class="tarjeta-titulo"><h3>Matriz de confusión de fruta</h3><span class="ayuda">filas = real · columnas = predicho</span></div>
-        <div id="matriz-confusion" class="matriz"></div>
-        <h4 class="subtitulo">Estado por % de manchas (solo cámara)</h4>
-        <div id="matriz-estado-vision" class="matriz"></div>
-      </article>
-    </div>
-
-    <article class="tarjeta">
-      <div class="tarjeta-titulo">
-        <h3>Análisis de error cuantitativo</h3>
-        <button id="boton-lote" class="boton boton-secundario boton-pequeno">Ejecutar 12 pruebas automáticas</button>
-      </div>
-      <div class="kpis kpis-pequenos" id="kpis-error"></div>
-      <div class="sus-doble sus-doble-ajustado">
-        <div class="tabla-desplazable"><table class="tabla tabla-compacta" id="tabla-error"></table></div>
-        <div>
-          <h4 class="subtitulo">Estado real vs. diagnosticado</h4>
-          <div id="matriz-estados" class="matriz"></div>
-          <p class="nota">En el Modo Laboratorio el gas se <strong>simula</strong> a partir de la etiqueta del dataset, por lo que la exactitud de estado allí refleja la lógica de fusión, no una medición química real.</p>
-        </div>
-      </div>
-    </article>
-
-    <article class="tarjeta">
-      <div class="tarjeta-titulo"><h3>Cumplimiento de objetivos específicos</h3></div>
-      <table class="tabla tabla-objetivos">
-        <thead><tr><th>Objetivo</th><th>Evidencia</th><th>Estado</th></tr></thead>
-        <tbody>
-          <tr><td>Diseñar el circuito HX711 + MQ-135 + ESP32 para medir peso y gases.</td><td>Asignación de GPIO y protecciones (Cap. 2), montaje funcional en Wokwi, lecturas visibles en el gemelo y las gráficas.</td><td><span class="sello parcial">Cumplido en simulación</span></td></tr>
-          <tr><td>Entrenar una red neuronal liviana con cámara web para clasificar la fruta y cuantificar manchas.</td><td>Transfer learning: MobileNetV2 preentrenada (ONNX, ejecutada con OpenCV) + comité de 5 MLP (scikit-learn) con 1504 características, evaluado en 105 fotos no vistas; % de manchas y de moho real con OpenCV; análisis desde webcam o foto.</td><td><span class="sello cumplido">Cumplido</span></td></tr>
-          <tr><td>Firmware y canal PC ↔ ESP32 para cruzar visión, peso y gas y calcular calorías y azúcares.</td><td>MQTT en tiempo real (telemetría, visión y comandos en ~0,2 s) con respaldo HTTP <code>/api/esp32/sincronizar</code>; reglas de estado idénticas en servidor y firmware.</td><td><span class="sello cumplido">Cumplido</span></td></tr>
-          <tr><td>Wi-Fi + Telegram para alertas automáticas.</td><td>Bot interactivo <code>@NutriVisionUTP_bot</code>: reporte con foto de cada fruta, alerta de PODRIDA (anti-repetición), aviso de conexión del ESP32, recordatorios de consumo y control remoto del ESP32 desde el celular. Mensajes recibidos en un teléfono real.</td><td><span class="sello cumplido">Cumplido</span></td></tr>
-          <tr><td>Calibrar y validar con frutas reales (verdes, maduras, podridas).</td><td>Error de peso calculado contra patrones simulados. Faltan las masas patrón físicas y la curva Rs/R0 del MQ-135.</td><td><span class="sello pendiente">Pendiente en hardware</span></td></tr>
-        </tbody>
-      </table>
-    </article>
-
-    <div class="sus-doble">
-      <article class="tarjeta">
-        <div class="tarjeta-titulo"><h3>Conclusiones técnicas</h3></div>
-        <ul class="lista" id="lista-conclusiones"></ul>
-      </article>
-      <article class="tarjeta">
-        <div class="tarjeta-titulo"><h3>Mejoras futuras</h3></div>
-        <ul class="lista">
-          <li>Calibrar la celda de carga con masas patrón en varios puntos (p. ej. 50, 100, 200, 500 g) y reemplazar el factor 0,42 de Wokwi.</li>
-          <li>Caracterizar el MQ-135 real: precalentamiento de 24-48 h, medir R0 en aire limpio y construir la curva Rs/R0 para cada fruta en cámara cerrada.</li>
-          <li>Ampliar el dataset con fotos propias tomadas por la webcam del prototipo (misma luz y fondo) y con más frutas.</li>
-          <li>Tomar fotos propias de manzanas y naranjas maduras (y medir su gas) para validar la etapa MADURA, que Kaggle no trae.</li>
-          <li>Guardar el historial en una base de datos para analizar la evolución de la maduración durante días.</li>
-          <li>Usar un broker MQTT privado con usuario y contraseña (TLS) en lugar del broker público de pruebas.</li>
-          <li>Guardar los recordatorios del bot de Telegram en una base de datos para que sobrevivan a un reinicio del servidor.</li>
-        </ul>
-      </article>
-    </div>
-
-    <aside class="rigor">
-      <h3>Nota de rigor sobre el sensor MQ-135</h3>
-      <p>El MQ-135 responde a una mezcla de gases (amoníaco, alcoholes, CO₂, compuestos volátiles) y no es selectivo a etileno. La lectura <code>gas_adc</code> es un <strong>indicador relativo</strong> (código de 0 a 4095 del ADC de 12 bits), no una concentración en ppm. En Wokwi el sensor se reemplaza por un potenciómetro, y en el Modo Laboratorio el valor se simula. Los umbrales 1500 y 2500 son parámetros experimentales del prototipo, no límites científicos de inocuidad alimentaria.</p>
-    </aside>
-  </div>
-</section>
 </main>
 
 <!-- ============================ MODAL CÁMARA ============================ -->

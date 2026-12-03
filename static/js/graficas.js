@@ -58,6 +58,7 @@ function crearSerie(etiqueta, color, ejeY = "y") {
   };
 }
 
+// [OBJETIVO 5] Gráficas históricas de peso y gas (Chart.js).
 export function crearGraficas() {
   const Chart = window.Chart;
 

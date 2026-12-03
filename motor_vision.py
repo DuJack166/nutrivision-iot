@@ -204,6 +204,7 @@ def calcular_mapa_textura(imagen_bgr):
     return np.sqrt(np.maximum(media_cuadrados - media * media, 0))
 
 
+# [OBJETIVO 2] Paso 1 de la visión: separar la fruta del fondo (HSV + morfología).
 def segmentar_fruta(imagen_bgr):
     """
     Devuelve (mascara_fruta, contornos_fruta, imagen_hsv, mapa_textura).
@@ -328,6 +329,7 @@ def detectar_pudricion_profunda(brillo, mascara_fruta):
         region = region_nueva
 
 
+# [OBJETIVO 2] [CRITERIO 5] Máscara de manchas (zonas oscuras y marrones).
 def calcular_mascara_manchas(imagen_hsv, mascara_fruta, mapa_textura):
     """
     Devuelve una máscara con los píxeles de deterioro DENTRO de la fruta.
@@ -362,6 +364,7 @@ def calcular_mascara_manchas(imagen_hsv, mascara_fruta, mapa_textura):
     return mascara_manchas.astype(np.uint8)
 
 
+# [OBJETIVO 2] [CRITERIO 5] Máscara de moho, calculada aparte de las manchas.
 def calcular_mascara_moho(imagen_hsv, mascara_fruta):
     """
     Píxeles de MOHO dentro de la fruta: gris / blanco sucio, o verde-azulado.
@@ -408,6 +411,7 @@ def calcular_mascara_moho(imagen_hsv, mascara_fruta):
     return mascara_moho
 
 
+# [OBJETIVO 2] porcentaje_manchas = píxeles de mancha / píxeles de fruta × 100.
 def calcular_porcentaje_manchas(mascara_manchas, mascara_fruta):
     """porcentaje_manchas = 100 * (píxeles de mancha) / (píxeles de fruta)."""
     area_fruta = int(np.count_nonzero(mascara_fruta))
@@ -629,6 +633,7 @@ def _histograma_de_bordes(recorte_bgr):
     return np.concatenate(histogramas)
 
 
+# [OBJETIVO 2] Vector de entrada de la red neuronal (color, forma, textura + CNN).
 def extraer_caracteristicas(imagen_bgr, imagen_hsv, mascara_fruta, contornos_fruta,
                             mascara_manchas, mapa_textura, porcentaje_manchas, porcentaje_moho):
     """
@@ -718,6 +723,7 @@ def son_fotos_duplicadas(firma_a, firma_b):
 # 7. Función principal (la que usarán los demás scripts y Flask)
 # ---------------------------------------------------------------------------
 
+# [OBJETIVO 2] FUNCIÓN PRINCIPAL de la visión artificial (la llama app.py).
 def analizar_imagen(origen, incluir_imagen_anotada=True):
     """
     Analiza una foto completa.

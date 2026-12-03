@@ -8,7 +8,7 @@ recomendaciones e íconos). Esta versión lo convierte en un bot INTERACTIVO:
          📊 Estado      -> peso, gas, voltaje, conexión del ESP32 en vivo.
          🍎 Fruta       -> foto con la máscara de OpenCV + diagnóstico completo.
          🥗 Nutrición   -> calorías y azúcares frente a la dieta diaria.
-         🎛 Control     -> tara, buzzer, LED, fruta aleatoria y modo (¡manda
+         🎛 Control     -> tara / quitar tara, buzzer, LED, fruta aleatoria y modo (¡manda
                            comandos al ESP32 de Wokwi desde el celular!).
          ⏰ Recordatorios, 📈 Resumen, 🔔 Alertas, ❓ Ayuda.
     2. AVISA solo (notificaciones automáticas):
@@ -75,6 +75,7 @@ def _leer_lista_chats():
     return {parte.strip() for parte in texto.split(",") if parte.strip()}
 
 
+# [OBJETIVO 4] [CRITERIO 4] Token y chat se leen de variables de entorno (.env / Render).
 def configurado():
     """True si hay token y al menos un chat autorizado."""
     return bool(os.getenv("TELEGRAM_TOKEN", "").strip() and _leer_lista_chats())
@@ -351,8 +352,9 @@ def formatear_nutricion(reporte):
 # 6. Botones en línea (inline)
 # ---------------------------------------------------------------------------
 BOTONES_CONTROL = [
-    [{"text": "⚖️ Tara remota", "callback_data": "cmd:tara"}, {"text": "🔊 Probar buzzer", "callback_data": "cmd:buzzer"}],
-    [{"text": "💡 Probar LED", "callback_data": "cmd:probar_led"}, {"text": "🔁 Reiniciar alerta", "callback_data": "cmd:reiniciar_alerta"}],
+    [{"text": "⚖️ Tara remota", "callback_data": "cmd:tara"}, {"text": "↩️ Quitar tara", "callback_data": "cmd:quitar_tara"}],
+    [{"text": "🔊 Probar buzzer", "callback_data": "cmd:buzzer"}, {"text": "💡 Probar LED", "callback_data": "cmd:probar_led"}],
+    [{"text": "🔁 Reiniciar alerta", "callback_data": "cmd:reiniciar_alerta"}],
     [{"text": "🎲 Colocar fruta aleatoria del dataset", "callback_data": "acc:fruta_aleatoria"}],
     [{"text": "🛰 Modo Wokwi", "callback_data": "modo:WOKWI"}, {"text": "🧪 Modo Laboratorio", "callback_data": "modo:LABORATORIO"}],
 ]
@@ -519,6 +521,7 @@ def notificar_conexion_esp32(conectado, canal):
         _encolar(enviar_texto, chat_id, texto)
 
 
+# [OBJETIVO 4] Alerta automática cuando el ESP32 detecta una fruta PODRIDA.
 def notificar_alerta_esp32(datos):
     """El ESP32 confirma que activó su alarma local (LED rojo + buzzer)."""
     if not _debe_notificar("critico"):
@@ -656,6 +659,7 @@ def _responder_alertas(chat_id, id_mensaje=None):
         enviar_texto(chat_id, texto, _botones_alertas())
 
 
+# [OBJETIVO 4] Comandos del chat (/estado, /fruta, control remoto del ESP32...).
 def _procesar_comando(chat_id, texto, nombre_usuario):
     texto = BOTONES_MENU.get(texto, texto)
     if not texto.startswith("/"):
@@ -796,6 +800,7 @@ def _hilo_escucha():
 # 10. Arranque
 # ---------------------------------------------------------------------------
 
+# [OBJETIVO 4] Arranque del bot (long polling en un hilo de fondo).
 def iniciar_bot(acciones):
     """
     Arranca los hilos del bot. `acciones` son funciones de app.py:

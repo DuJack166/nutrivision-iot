@@ -11,7 +11,6 @@
  *   - Cambiar de modo (Wokwi / Laboratorio).
  *   - Colocar frutas del dataset, subir fotos o capturar con la cámara web.
  *   - Enviar comandos remotos al ESP32.
- *   - Llenar la pestaña de Sustentación con métricas y análisis de error.
  */
 
 import { iniciarGemelo, actualizarGemelo, colocarFruta, animarComando } from "./gemelo3d.js";
@@ -49,7 +48,7 @@ const estadoInterfaz = {
   consultando: false,
   estadoAnterior: null,    // para detectar cambios de estado y sonar el buzzer
   frutaActual: "—",        // fruta del último análisis (para el gemelo en vivo)
-  mqtt: { cliente: null, config: null, conectado: false, ultimaTelemetriaMs: 0 },
+  mqtt: { cliente: null, config: null, conectado: false, ultimaTelemetriaMs: 0, visionPendiente: null },
 };
 
 // ---------------------------------------------------------------------------
@@ -159,7 +158,6 @@ function configurarPestanas() {
     boton.addEventListener("click", () => {
       $$(".pestana").forEach((b) => b.classList.toggle("activa", b === boton));
       $$(".vista").forEach((vista) => vista.classList.toggle("activa", vista.id === `vista-${boton.dataset.pestana}`));
-      if (boton.dataset.pestana === "sustentacion") cargarSustentacion();
     });
   });
 }
@@ -184,6 +182,9 @@ function configurarSelectorModo() {
       try {
         const { modo } = await pedirJSON("/api/modo", { method: "POST", body: JSON.stringify({ modo: boton.dataset.modo }) });
         pintarModo(modo);
+        // Si el usuario eligió Laboratorio a mano, la página respeta esa
+        // decisión y no vuelve sola a Wokwi aunque el ESP32 siga transmitiendo.
+        estadoInterfaz.laboratorioElegidoAMano = modo === "LABORATORIO";
         mostrarAviso(modo === "WOKWI" ? "Modo IoT en Vivo: esperando al ESP32 de Wokwi" : "Modo Laboratorio Virtual 3D activado");
       } catch (error) {
         mostrarAviso(error.message, "error");
@@ -212,13 +213,18 @@ async function consultarEstado() {
 function pintarEstado(estado) {
   if (estado.modo !== estadoInterfaz.modo) pintarModo(estado.modo);
 
-  // Píldora de conexión Wokwi (con el canal: MQTT en tiempo real o HTTP).
-  const conectado = estado.conexion_wokwi === "CONECTADO";
+  // Píldora de conexión Wokwi. El ESP32 está CONECTADO si el servidor lo ve
+  // o si a esta página le está llegando su telemetría por MQTT (la página
+  // habla con el broker directamente, sin pasar por el servidor).
+  const vistoPorPagina = telemetriaMqttVigente();
+  const conectado = estado.conexion_wokwi === "CONECTADO" || vistoPorPagina;
   const pildora = $("#pildora-wokwi");
   pildora.classList.toggle("conectado", conectado);
   pildora.classList.toggle("desconectado", !conectado);
-  pildora.querySelector(".texto").textContent = `Wokwi ${estado.conexion_wokwi}`;
-  pildora.title = conectado ? `ESP32 conectado por ${estado.canal_esp32}` : "ESP32 de Wokwi desconectado";
+  pildora.querySelector(".texto").textContent = conectado ? "Wokwi CONECTADO" : "Wokwi DESCONECTADO";
+  pildora.title = conectado
+    ? `ESP32 conectado por ${estado.conexion_wokwi === "CONECTADO" ? estado.canal_esp32 : "MQTT"}`
+    : "ESP32 de Wokwi desconectado";
 
   const analisis = estado.ultimo_analisis;
   estadoInterfaz.frutaActual = analisis ? analisis.fruta_predicha : "—";
@@ -309,14 +315,33 @@ function latidoTiempoReal() {
 
 /** Un mensaje de telemetría del ESP32: se pinta al instante (sin servidor). */
 function recibirTelemetria(datos) {
-  if (estadoInterfaz.modo !== "WOKWI") return;
   estadoInterfaz.mqtt.ultimaTelemetriaMs = performance.now();
+  if (estadoInterfaz.modo !== "WOKWI") {
+    // El ESP32 está transmitiendo pero el panel sigue en Laboratorio (por
+    // ejemplo, si el servidor no alcanzó a verlo): se cambia solo a Wokwi.
+    activarModoWokwiPorTelemetria();
+    return;
+  }
   latidoTiempoReal();
   // El ESP32 calcula el estado con las MISMAS reglas que el servidor.
   pintarLecturas(datos, datos.estado_esp32 || "ESPERA");
   agregarPuntoEnVivo(datos);
 }
 
+/** Pide al servidor el Modo IoT en Vivo (como máximo una vez cada 10 s). */
+async function activarModoWokwiPorTelemetria() {
+  if (estadoInterfaz.laboratorioElegidoAMano) return;
+  const ahora = performance.now();
+  if (ahora - (estadoInterfaz.mqtt.ultimoCambioAutomaticoMs || -Infinity) < 10000) return;
+  estadoInterfaz.mqtt.ultimoCambioAutomaticoMs = ahora;
+  try {
+    await pedirJSON("/api/modo", { method: "POST", body: JSON.stringify({ modo: "WOKWI" }) });
+    pintarModo("WOKWI");
+    mostrarAviso("ESP32 de Wokwi detectado: Modo IoT en Vivo ⚡");
+  } catch { /* se reintenta con la próxima telemetría */ }
+}
+
+// [OBJETIVO 3] [CRITERIO 7] La página se suscribe al broker MQTT (WebSocket) y ve al ESP32 en vivo.
 async function conectarTiempoReal() {
   pintarPildoraTiempoReal();
   if (!window.mqtt) return;
@@ -335,6 +360,7 @@ async function conectarTiempoReal() {
       estadoInterfaz.mqtt.conectado = true;
       cliente.subscribe([config.tema_telemetria, config.tema_presencia]);
       pintarPildoraTiempoReal();
+      if (estadoInterfaz.mqtt.visionPendiente) publicarVisionMqtt(estadoInterfaz.mqtt.visionPendiente);
     });
     const alPerderConexion = () => { estadoInterfaz.mqtt.conectado = false; pintarPildoraTiempoReal(); };
     cliente.on("close", alPerderConexion);
@@ -350,6 +376,30 @@ async function conectarTiempoReal() {
   } catch {
     pintarPildoraTiempoReal();
   }
+}
+
+// [OBJETIVO 3] [CRITERIO 7] La página también le manda la fruta al ESP32 (camino de respaldo).
+/**
+ * Envía al ESP32 la fruta que muestra la página (fruta, % de manchas y % de
+ * moho), RETENIDA en el broker: si el ESP32 se conecta después, la recibe
+ * igual. Es un segundo camino además del servidor: así la OLED de Wokwi
+ * siempre muestra la misma fruta que la página, aunque el MQTT del servidor
+ * falle. La versión evita que el ESP32 aplique dos veces el mismo análisis.
+ */
+function publicarVisionMqtt(analisis) {
+  const { cliente, conectado, config } = estadoInterfaz.mqtt;
+  if (!cliente || !conectado || !config?.tema_vision) {
+    estadoInterfaz.mqtt.visionPendiente = analisis;  // se envía al conectar
+    return;
+  }
+  estadoInterfaz.mqtt.visionPendiente = null;
+  cliente.publish(config.tema_vision, JSON.stringify({
+    fruta: analisis.fruta_predicha,
+    porcentaje_manchas: Math.round(analisis.porcentaje_manchas * 10) / 10,
+    porcentaje_moho: Math.round(analisis.porcentaje_moho * 10) / 10,
+    version: analisis.version,
+    marca_tiempo: Date.now() / 1000,
+  }), { qos: 1, retain: true });
 }
 
 /** Publica el comando directo al ESP32 (llega en ~0,1-0,3 s). */
@@ -429,6 +479,7 @@ function pintarAnalisis(analisis, esNuevo = true) {
   pintarDatosAnalisis(analisis);
   if (!esNuevo) return;
   estadoInterfaz.versionAnalisis = analisis.version;
+  publicarVisionMqtt(analisis);  // la OLED de Wokwi muestra la misma fruta
 
   const fotoReal = $("#foto-real");
   fotoReal.src = muestra ? `/${muestra.ruta_imagen}` : `data:image/jpeg;base64,${analisis.imagen_original_base64 || ""}`;
@@ -507,6 +558,7 @@ async function analizarFoto(cuerpo) {
   }
 }
 
+// [OBJETIVO 3] Botones: fruta aleatoria, subir foto, cámara web y control remoto del ESP32.
 function configurarAcciones() {
   $("#boton-fruta-aleatoria").addEventListener("click", () => seleccionarMuestra({ aleatoria: true }));
 
@@ -622,140 +674,6 @@ function pintarGaleria() {
 }
 
 // ---------------------------------------------------------------------------
-// Pestaña de Sustentación
-// ---------------------------------------------------------------------------
-function kpi(titulo, valor, detalle = "") {
-  return `<div class="kpi"><span>${titulo}</span><strong>${valor}</strong><small>${detalle}</small></div>`;
-}
-
-/** Matriz como mapa de calor: más intensidad = más casos. */
-function pintarMatriz(contenedor, etiquetas, valores, colorRGB) {
-  const maximo = Math.max(1, ...valores.flat());
-  const columnas = etiquetas.length + 1;
-  let html = `<div class="encabezado-matriz"></div>`;
-  html += etiquetas.map((e) => `<div class="encabezado-matriz">${e}</div>`).join("");
-  valores.forEach((fila, i) => {
-    html += `<div class="encabezado-matriz">${etiquetas[i]}</div>`;
-    html += fila.map((valor, j) => {
-      const alfa = 0.08 + 0.75 * (valor / maximo);
-      const color = i === j ? colorRGB : "248,113,113";
-      const fondo = valor ? `rgba(${color},${alfa})` : "rgba(255,255,255,0.03)";
-      return `<div class="celda" style="background:${fondo}">${valor}</div>`;
-    }).join("");
-  });
-  contenedor.style.gridTemplateColumns = `90px repeat(${columnas - 1}, 1fr)`;
-  contenedor.innerHTML = html;
-}
-
-async function cargarSustentacion() {
-  try {
-    const [{ metricas }, analisisError] = await Promise.all([pedirJSON("/api/metricas"), pedirJSON("/api/analisis-error")]);
-    pintarMetricas(metricas);
-    pintarAnalisisError(analisisError, metricas);
-  } catch (error) {
-    mostrarAviso(error.message, "error");
-  }
-}
-
-function pintarMetricas(metricas) {
-  const totalPrueba = metricas.datos.fotos_prueba;
-  const errores = totalPrueba - Math.round(metricas.exactitud * totalPrueba);
-  const estado = metricas.estado;
-  $("#kpis-modelo").innerHTML = [
-    kpi("Exactitud de fruta", porcentaje(metricas.exactitud, 2), `${totalPrueba} fotos no vistas · ${errores} errores`),
-    kpi("Exactitud de estado", porcentaje(estado.exactitud_solo_vision, 2), "manchas + moho (solo cámara)"),
-    kpi("Estado con gas", porcentaje(estado.exactitud_fusion_gas, 2), "manchas + moho + gas simulado"),
-    kpi("Ejemplos de entrenamiento", metricas.datos.fotos_entrenamiento, "fotos de train + 1 copia aumentada"),
-    kpi("Arquitectura MLP", `${metricas.arquitectura.entradas}·${metricas.arquitectura.capas_ocultas.join("·")}·${metricas.arquitectura.salidas}`,
-      `${metricas.arquitectura.redes_en_comite ?? 1} redes en comité · ReLU · ~${metricas.arquitectura.epocas} épocas`),
-    kpi("Fruta en PODRIDA", porcentaje(metricas.exactitud_por_estado.PODRIDA), "el caso más difícil"),
-  ].join("");
-
-  const filas = Object.entries(metricas.por_fruta).map(([fruta, m]) => `
-    <tr><td>${fruta}</td><td class="num">${m.precision.toFixed(3)}</td><td class="num">${m.recall.toFixed(3)}</td>
-    <td class="num">${m.f1.toFixed(3)}</td><td class="num">${m.soporte}</td></tr>`).join("");
-  $("#tabla-por-fruta").innerHTML = `<thead><tr><th>Fruta</th><th>Precisión</th><th>Recall</th><th>F1</th><th>Fotos</th></tr></thead><tbody>${filas}</tbody>`;
-  $("#nota-modelo").textContent = `Entrenado el ${metricas.fecha_entrenamiento.replace("T", " ")}. Exactitud de fruta por estado: ` +
-    `FRESCA ${porcentaje(metricas.exactitud_por_estado.FRESCA)} · MADURA ${porcentaje(metricas.exactitud_por_estado.MADURA)} · ` +
-    `PODRIDA ${porcentaje(metricas.exactitud_por_estado.PODRIDA)}.`;
-
-  pintarMatriz($("#matriz-confusion"), metricas.matriz_confusion.etiquetas, metricas.matriz_confusion.valores, "52,211,153");
-  pintarMatriz($("#matriz-estado-vision"), estado.matriz_solo_vision.etiquetas, estado.matriz_solo_vision.valores, "52,211,153");
-
-  const excluidas = (metricas.datos.fotos_train_excluidas_por_fuga ?? 0) + (metricas.datos.fotos_train_excluidas_por_gemela_visual ?? 0);
-  const comparacion = metricas.comparacion_versiones || [];
-  const textoComparacion = comparacion.length
-    ? comparacion.map((v) => `${v.version}: <strong>${porcentaje(v.exactitud, 1)}</strong> (${v.descripcion})`).join(" · ")
-    : "";
-  $("#lista-conclusiones").innerHTML = [
-    `Transfer learning: MobileNetV2, una CNN preentrenada con 1,2 millones de fotos de ImageNet, hace de "ojos" (1280 características por foto) y nuestro comité de ${metricas.arquitectura.redes_en_comite ?? 1} redes MLP decide la fruta. Exactitud: <strong>${porcentaje(metricas.exactitud, 2)}</strong> en ${totalPrueba} fotos que nunca vio.`,
-    textoComparacion ? `Evolución del modelo sobre las mismas ${totalPrueba} fotos de prueba: ${textoComparacion}.` : "",
-    "Tres estados con significado para el consumidor: FRESCA (apta), MADURA (apta, consumir pronto) y PODRIDA (no apta: moho o descomposición).",
-    "OpenCV mide el moho aparte: gris, blanco sucio o verde-azulado, neutro en el espacio Lab, grande y hacia el interior (para no confundirlo con pecas de banano ni con la sombra de la fruta). Con 8 % de moho la fruta es PODRIDA aunque el resto se vea sano: antes una naranja con 59 % de moho salía MADURA.",
-    "Hallazgo sobre el dataset: Kaggle solo tiene frutas fresh y rotten. Las manzanas y naranjas rotten con pocas manchas también tienen pudrición o moho, así que no se usan como \"maduras\". En manzana y naranja la madurez la detecta el gas del MQ-135; en el banano, sus pecas.",
-    `Hallazgo clave: Kaggle separó train y test <strong>después</strong> del aumento de datos y además repite fotos con otro nombre. Se excluyeron ${excluidas} fotos de train (variantes y gemelas visuales de las fotos de prueba) para que la evaluación sea honesta.`,
-    `El estado sale de reglas de umbral sobre manchas, moho y gas, no de la red: solo con la cámara acierta <strong>${porcentaje(estado.exactitud_solo_vision, 2)}</strong>. Las fotos de prueba se eligieron con margen frente a esos umbrales: la cifra mide la coherencia del sistema, no una validación independiente.`,
-    "El servidor y el firmware aplican exactamente las mismas reglas (moho 8 %, manchas 15 %, banano 52 %, gas 1500/2500), así el diagnóstico es coherente en la web, el bot, la OLED y el LED.",
-  ].filter(Boolean).map((texto) => `<li>${texto}</li>`).join("");
-}
-
-function pintarAnalisisError({ resumen, matriz_estados, pruebas }) {
-  const sinDatos = resumen.total_pruebas === 0;
-  $("#kpis-error").innerHTML = [
-    kpi("Pruebas ejecutadas", resumen.total_pruebas, sinDatos ? "usa el botón de pruebas automáticas" : ""),
-    kpi("Error medio de peso", sinDatos ? "—" : `${resumen.error_medio_absoluto_peso_g.toFixed(2)} g`, sinDatos ? "" : `máx. ${resumen.error_maximo_peso_g} g`),
-    kpi("Error relativo de peso", sinDatos ? "—" : `${resumen.error_medio_peso_porcentaje.toFixed(2)} %`, "frente al peso patrón"),
-    kpi("Exactitud de fruta", sinDatos ? "—" : porcentaje(resumen.exactitud_fruta), "red neuronal"),
-    kpi("Exactitud de estado", sinDatos ? "—" : porcentaje(resumen.exactitud_estado), "fusión manchas + gas"),
-    kpi("Voltaje medio MQ-135", sinDatos ? "—" : `${resumen.voltaje_medio_adc.toFixed(3)} V`, "ADC × 3,3 / 4095"),
-  ].join("");
-
-  const filas = pruebas.slice().reverse().map((p) => `
-    <tr>
-      <td class="num">${p.numero}</td><td>${p.modo === "WOKWI" ? "Wokwi" : "Lab"}</td><td class="num">#${p.id_muestra}</td>
-      <td>${p.fruta_real}</td><td class="${p.acierto_fruta ? "ok" : "fallo"}">${p.fruta_predicha}</td>
-      <td>${p.estado_real}</td><td class="${p.acierto_estado ? "ok" : "fallo"}">${p.estado_diagnosticado}</td>
-      <td class="num">${p.porcentaje_manchas.toFixed(1)}</td>
-      <td class="num">${p.peso_patron_g.toFixed(1)}</td><td class="num">${p.peso_medido_g.toFixed(1)}</td>
-      <td class="num">${p.error_peso_g.toFixed(2)}</td><td class="num">${p.error_peso_porcentaje.toFixed(2)}</td>
-      <td class="num">${p.gas_adc}</td><td class="num">${p.voltaje_adc.toFixed(3)}</td>
-      <td class="num">${p.calorias_kcal.toFixed(1)}</td><td class="num">${p.azucares_g.toFixed(1)}</td>
-    </tr>`).join("");
-  $("#tabla-error").innerHTML = `
-    <thead><tr><th>#</th><th>Modo</th><th>Muestra</th><th>Fruta real</th><th>Predicha</th><th>Estado real</th>
-    <th>Diagnóstico</th><th>Manchas %</th><th>Patrón g</th><th>Medido g</th><th>Error g</th><th>Error %</th>
-    <th>Gas ADC</th><th>Voltaje V</th><th>kcal</th><th>Azúcar g</th></tr></thead>
-    <tbody>${filas || `<tr><td colspan="16" class="nota">Aún no hay pruebas. Coloca frutas en el panel o ejecuta las pruebas automáticas.</td></tr>`}</tbody>`;
-
-  pintarMatriz($("#matriz-estados"), matriz_estados.etiquetas, matriz_estados.valores, "52,211,153");
-}
-
-function configurarPruebasAutomaticas() {
-  $("#boton-lote").addEventListener("click", async (evento) => {
-    const boton = evento.currentTarget;
-    if (estadoInterfaz.modo !== "LABORATORIO") {
-      mostrarAviso("Las pruebas automáticas usan el Modo Laboratorio (en Wokwi el peso lo mide el ESP32).", "error");
-      return;
-    }
-    boton.disabled = true;
-    // 12 pruebas: 4 por fruta, alternando estados, para una muestra balanceada.
-    const elegidas = [];
-    for (const fruta of ["Manzana", "Banano", "Naranja"]) {
-      const candidatas = estadoInterfaz.muestras.filter((m) => m.fruta === fruta).sort(() => Math.random() - 0.5);
-      elegidas.push(...candidatas.slice(0, 4));
-    }
-    for (const [indice, muestra] of elegidas.entries()) {
-      boton.textContent = `Ejecutando ${indice + 1}/12…`;
-      await pedirJSON("/api/dataset/seleccionar", { method: "POST", body: JSON.stringify({ id: muestra.id }) }).catch(() => null);
-    }
-    boton.textContent = "Ejecutar 12 pruebas automáticas";
-    boton.disabled = false;
-    await cargarSustentacion();
-    mostrarAviso("12 pruebas registradas en el análisis de error");
-  });
-}
-
-// ---------------------------------------------------------------------------
 // Arranque
 // ---------------------------------------------------------------------------
 async function iniciar() {
@@ -763,7 +681,6 @@ async function iniciar() {
   configurarAudio();
   configurarSelectorModo();
   configurarAcciones();
-  configurarPruebasAutomaticas();
   crearGraficas();
   iniciarGemelo($("#contenedor-3d"));
 

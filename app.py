@@ -22,6 +22,15 @@ Ejecutar en local:   .venv/bin/python app.py   ->   http://localhost:5050
 En Render se usa gunicorn (ver Procfile) y el puerto llega en la variable PORT.
 """
 
+# ============================================================================
+#  MAPA PARA LA SUSTENTACIÓN (en VS Code: Ctrl+Shift+F o Cmd+Shift+F busca la
+#  etiqueta en TODO el proyecto). Lista completa en README.md.
+#    [OBJETIVO 2] Visión artificial    [OBJETIVO 3] Comunicación con el ESP32
+#    [OBJETIVO 4] Telegram             [OBJETIVO 5] Validación y análisis de error
+#    [CRITERIO 2] Visión en el servidor, [CRITERIO 4] secretos en variables de
+#    entorno, [CRITERIO 6] fusión de sensores, [CRITERIO 7] MQTT + respaldo HTTP
+# ============================================================================
+
 import base64
 import json
 import os
@@ -84,6 +93,7 @@ ADC_MAXIMO = 4095
 VOLTAJE_REFERENCIA = 3.3
 
 # Valores nutricionales de referencia por cada 100 g (USDA FoodData Central).
+# [OBJETIVO 3] Tabla nutricional (USDA): base del cálculo de calorías y azúcares.
 NUTRICION_POR_100G = {
     "Manzana": {"calorias_kcal": 52, "azucares_g": 10.4},
     "Banano":  {"calorias_kcal": 89, "azucares_g": 12.2},
@@ -92,6 +102,7 @@ NUTRICION_POR_100G = {
 
 COMANDOS_PERMITIDOS = {
     "tara": "Tara remota (poner la báscula en cero)",
+    "quitar_tara": "Quitar la tara (volver al cero original)",
     "buzzer": "Probar el buzzer",
     "probar_led": "Probar el LED RGB",
     "reiniciar_alerta": "Reiniciar la alerta de PODRIDA",
@@ -128,12 +139,16 @@ estado_sistema = {
     "lectura_actual": {"peso_gramos": 0.0, "gas_adc": 0, "voltaje_adc": 0.0},
     "muestra_colocada": None,      # muestra del dataset que está "sobre la báscula"
     "ultimo_analisis": None,       # resultado completo del último análisis visual
-    "version_analisis": 0,         # sube en 1 con cada análisis nuevo
+    # Sube en 1 con cada análisis nuevo. Arranca en la hora actual (segundos)
+    # y no en 0: si Render se reinicia, las versiones nuevas nunca repiten una
+    # vieja (el ESP32 ignora un análisis con la misma versión que ya tiene).
+    "version_analisis": int(time.time()),
     "cola_comandos": [],           # [{"comando", "marca_tiempo"}] pendientes para el ESP32
     "historial": deque(maxlen=TAMANO_HISTORIAL),
     "registro_pruebas": [],        # pruebas ejecutadas para el análisis de error
     "offset_tara_lab_g": 0.0,
-    "tara_aplicada": False,        # True desde la tara hasta colocar otra fruta
+    "tara_aplicada": False,        # True desde la tara hasta quitarla o volver a pesar algo
+    "tara_activa_esp32": False,    # el ESP32 reporta si tiene una tara aplicada
     "ultima_lectura_lab": 0.0,
 }
 
@@ -146,6 +161,7 @@ def adc_a_voltaje(valor_adc):
     return round(valor_adc * VOLTAJE_REFERENCIA / ADC_MAXIMO, 3)
 
 
+# [OBJETIVO 3] Cálculo nutricional: (peso / 100) × valor por cada 100 g.
 def estimar_nutricion(fruta, peso_gramos):
     """cantidad = (peso / 100) × valor por 100 g. Es una estimación de la
     porción, no una medición química de la fruta."""
@@ -159,6 +175,7 @@ def estimar_nutricion(fruta, peso_gramos):
     }
 
 
+# [OBJETIVO 2] La red neuronal (comité de 5 MLP) decide qué fruta es.
 def predecir_fruta(caracteristicas):
     """Pasa el vector de características por la red neuronal y devuelve la
     fruta más probable y la probabilidad de cada clase."""
@@ -201,6 +218,7 @@ def agregar_ruido(valor, desviacion):
     return valor + random.gauss(0, desviacion)
 
 
+# [OBJETIVO 5] Modo Laboratorio Virtual 3D: valida el sistema sin el ESP32.
 def simular_lectura_laboratorio():
     """
     Modo Laboratorio: genera la lectura que daría la báscula y el MQ-135 con
@@ -229,6 +247,10 @@ def registrar_lectura(lectura, origen):
     """Guarda la lectura como actual y la agrega al historial de gráficas
     (como máximo 2 puntos por segundo, aunque MQTT llegue más rápido)."""
     estado_sistema["lectura_actual"] = lectura
+    # Si después de una tara se vuelve a pesar algo, el aviso "TARA APLICADA"
+    # ya no aplica: la báscula está midiendo con normalidad.
+    if lectura["peso_gramos"] > PESO_MINIMO_FRUTA_G:
+        estado_sistema["tara_aplicada"] = False
     historial = estado_sistema["historial"]
     if historial and time.time() - historial[-1]["marca_tiempo"] < SEGUNDOS_ENTRE_PUNTOS_HISTORIAL:
         return
@@ -246,7 +268,10 @@ def estado_actual_diagnosticado():
     analisis = estado_sistema["ultimo_analisis"]
     lectura = estado_sistema["lectura_actual"]
     if lectura["peso_gramos"] <= PESO_MINIMO_FRUTA_G:
-        return "TARA APLICADA" if estado_sistema["tara_aplicada"] else "ESPERA"
+        # En Wokwi manda la bandera del propio ESP32 (sabe si tiene tara activa).
+        tara = estado_sistema["tara_aplicada"] or (
+            estado_sistema["modo"] == MODO_WOKWI and estado_sistema["tara_activa_esp32"])
+        return "TARA APLICADA" if tara else "ESPERA"
     manchas = analisis["porcentaje_manchas"] if analisis else 0.0
     moho = analisis["porcentaje_moho"] if analisis else 0.0
     fruta = analisis["fruta_predicha"] if analisis else None
@@ -275,6 +300,7 @@ def aplicar_lectura_en_vivo(analisis_copia):
     return analisis_copia
 
 
+# [OBJETIVO 2] [CRITERIO 2] La visión corre en el SERVIDOR: MobileNetV2 no cabe en los 520 KB del ESP32.
 def analizar_muestra(origen_imagen, muestra=None):
     """
     Corre el análisis visual completo sobre una foto:
@@ -311,6 +337,7 @@ def analizar_muestra(origen_imagen, muestra=None):
     return analisis
 
 
+# [CRITERIO 6] Fusión de sensores: gas + manchas + moho -> estado de la fruta.
 def completar_diagnostico(analisis, lectura):
     """Agrega al análisis el estado fusionado, la nutrición y el veredicto de
     estado (solo si hay etiqueta real del dataset)."""
@@ -366,6 +393,7 @@ def analisis_publico(analisis, incluir_imagenes=True):
     return copia
 
 
+# [CRITERIO 2] Al ESP32 solo le llegan 3 datos: fruta, % de manchas y % de moho.
 def guardar_nuevo_analisis(analisis):
     """Guarda el análisis como el actual, sube el número de versión y se lo
     envía al ESP32 por MQTT (llega a la OLED en menos de medio segundo)."""
@@ -380,6 +408,7 @@ def guardar_nuevo_analisis(analisis):
 # Telemetría del ESP32 (la usan MQTT y el endpoint HTTP de respaldo)
 # ---------------------------------------------------------------------------
 
+# [OBJETIVO 3] Telemetría del ESP32 (peso, gas, estado), llegue por MQTT o por HTTP.
 def procesar_telemetria_esp32(datos, canal):
     """
     Procesa una lectura del ESP32, venga por MQTT o por HTTP.
@@ -397,6 +426,7 @@ def procesar_telemetria_esp32(datos, canal):
         estado_sistema["esp32_presente_mqtt"] = True
     estado_sistema["estado_reportado_esp32"] = datos.get("estado_esp32")
     estado_sistema["alerta_enviada_esp32"] = bool(datos.get("alerta_enviada", False))
+    estado_sistema["tara_activa_esp32"] = bool(datos.get("tara_activa", False))
 
     analisis = estado_sistema["ultimo_analisis"]
     # En Modo Laboratorio las lecturas del ESP32 no se mezclan con las simuladas.
@@ -430,6 +460,7 @@ def al_cambiar_presencia_mqtt(en_linea):
             estado_sistema["ultima_sincronizacion_wokwi"] = time.time()
 
 
+# [OBJETIVO 4] Alerta del ESP32 -> bot de Telegram.
 def al_recibir_alerta_mqtt(datos):
     """Callback de canal_mqtt: el ESP32 activó su alarma local de PODRIDA."""
     bot_telegram.notificar_alerta_esp32(datos)
@@ -439,6 +470,7 @@ def al_recibir_alerta_mqtt(datos):
 # Comandos remotos (los usan la web, Telegram y el endpoint /api/comando)
 # ---------------------------------------------------------------------------
 
+# [OBJETIVO 3] [OBJETIVO 4] Comandos remotos (web y Telegram) hacia el ESP32.
 def ejecutar_comando_remoto(comando, ya_entregado_por_mqtt=False):
     """
     Aplica un comando. Llamar con candado_estado adquirido.
@@ -461,9 +493,13 @@ def ejecutar_comando_remoto(comando, ya_entregado_por_mqtt=False):
             canal = "COLA_HTTP"
     if comando == "tara":
         estado_sistema["tara_aplicada"] = True
-    if estado_sistema["modo"] == MODO_LABORATORIO and comando == "tara":
-        # Tara virtual: lo que pesa ahora pasa a ser el nuevo cero.
-        estado_sistema["offset_tara_lab_g"] += estado_sistema["lectura_actual"]["peso_gramos"]
+        if estado_sistema["modo"] == MODO_LABORATORIO:
+            # Tara virtual: lo que pesa ahora pasa a ser el nuevo cero.
+            estado_sistema["offset_tara_lab_g"] += estado_sistema["lectura_actual"]["peso_gramos"]
+    if comando == "quitar_tara":
+        # Vuelve al cero original: la báscula mide otra vez el peso completo.
+        estado_sistema["tara_aplicada"] = False
+        estado_sistema["offset_tara_lab_g"] = 0.0
     if comando == "reiniciar_alerta":
         estado_sistema["alerta_enviada_esp32"] = False
     return canal
@@ -492,6 +528,7 @@ def pagina_principal():
     return render_template("index.html")
 
 
+# [OBJETIVO 3] [CRITERIO 7] Endpoint de respaldo HTTP que usa el ESP32 cuando MQTT no responde.
 @app.post("/api/esp32/sincronizar")
 def sincronizar_esp32():
     """
@@ -568,6 +605,7 @@ def obtener_estado():
             "comandos_pendientes": comandos_vigentes(),
             "historial": list(estado_sistema["historial"])[-PUNTOS_HISTORIAL_RESPUESTA:],
             "tara_aplicada": estado_sistema["tara_aplicada"],
+            "tara_activa_esp32": estado_sistema["tara_activa_esp32"],
             "ultimo_analisis": analisis_en_vivo,
             "total_pruebas": len(estado_sistema["registro_pruebas"]),
             "telegram": bot_telegram.estado_bot(),
@@ -730,6 +768,7 @@ def encolar_comando():
         })
 
 
+# [OBJETIVO 5] Análisis de error cuantitativo (peso, fruta y estado).
 @app.get("/api/analisis-error")
 def calcular_analisis_error():
     """
@@ -895,6 +934,7 @@ def estado_telegram():
     return jsonify({"ok": True, "telegram": bot_telegram.estado_bot()})
 
 
+# [OBJETIVO 4] [CRITERIO 4] Reporte manual protegido con clave (compare_digest).
 @app.post("/api/telegram/reporte")
 def enviar_reporte_telegram():
     """
@@ -955,6 +995,11 @@ def revisar_sistema():
         if cambio_conexion and conectado and estado_sistema["modo"] != MODO_WOKWI:
             aplicar_modo(MODO_WOKWI)
             print(f"[SISTEMA] ESP32 detectado por {canal}: Modo IoT en Vivo activado.")
+        elif cambio_conexion and not conectado and estado_sistema["modo"] == MODO_WOKWI:
+            # Al cerrar Wokwi el panel no se queda en 0 g: el laboratorio
+            # virtual sigue simulando peso y gas con la fruta colocada.
+            aplicar_modo(MODO_LABORATORIO)
+            print("[SISTEMA] ESP32 desconectado: se volvió al Modo Laboratorio Virtual 3D.")
 
         reporte = construir_reporte_actual()
         if estado_sistema["modo"] == MODO_WOKWI and not conectado:
@@ -990,6 +1035,7 @@ def ciclo_vigilante():
 _servicios_iniciados = False
 
 
+# [OBJETIVO GENERAL] Aquí se une todo: canal MQTT + bot de Telegram + vigilante.
 def iniciar_servicios_de_fondo():
     """Arranca MQTT, el bot de Telegram y el vigilante (una sola vez)."""
     global _servicios_iniciados

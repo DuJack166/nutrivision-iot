@@ -106,6 +106,7 @@ def obtener_nombre_base(nombre_archivo):
     return PATRON_PREFIJO_AUMENTO.sub("", nombre_archivo)
 
 
+# [CRITERIO 9] Control de fuga de datos: las fotos de prueba nunca entran al entrenamiento.
 def obtener_fotos_base_de_prueba():
     """Conjunto (carpeta, foto base) de las 105 fotos de prueba."""
     metadata = json.loads(ARCHIVO_METADATA.read_text(encoding="utf-8"))
@@ -163,6 +164,7 @@ def crear_copia_aumentada(imagen_bgr, generador_aleatorio):
     return np.rot90(copia, giros).copy()
 
 
+# [OBJETIVO 2] [CRITERIO 9] Carga TRAIN excluyendo variantes y gemelas de las fotos de prueba.
 def cargar_datos_entrenamiento():
     """
     Toma hasta 1500 fotos por carpeta de TRAIN (+ sus copias aumentadas) y
@@ -265,8 +267,9 @@ def evaluar_estados(frutas_predichas, estados_reales, manchas, mohos, gases):
     }
 
 
+# [OBJETIVO 2] Red neuronal liviana: MLPClassifier con capas ocultas 128 -> 64 -> 3 salidas.
 def crear_red_neuronal(semilla):
-    """Una red MLP: 223 entradas -> 128 -> 64 -> 3 salidas (ReLU).
+    """Una red MLP: 1504 entradas (224 propias + 1280 de MobileNetV2) -> 128 -> 64 -> 3 salidas (ReLU).
     early_stopping detiene el entrenamiento cuando deja de mejorar en un 10 %
     de validación interna, para evitar el sobreajuste."""
     return MLPClassifier(
@@ -279,6 +282,7 @@ def crear_red_neuronal(semilla):
     )
 
 
+# [OBJETIVO 2] [CRITERIO 11] Escalador + comité de 5 redes MLP que votan.
 def crear_modelo():
     """
     Pipeline de dos pasos:
@@ -296,6 +300,7 @@ def crear_modelo():
     return Pipeline([("escalador", StandardScaler()), ("comite_redes", comite)])
 
 
+# [OBJETIVO 5] Entrena, evalúa en 105 fotos NO vistas y guarda metricas_modelo.json.
 def main():
     print("Extrayendo características de TRAIN...")
     x_entrenamiento, y_entrenamiento, descartadas, exclusiones = cargar_datos_entrenamiento()

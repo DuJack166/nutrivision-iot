@@ -940,6 +940,7 @@ function animar() {
 // ---------------------------------------------------------------------------
 // API pública
 // ---------------------------------------------------------------------------
+// [OBJETIVO 5] Gemelo digital 3D: réplica virtual de la báscula (Three.js).
 export function iniciarGemelo(contenedor) {
   const ancho = contenedor.clientWidth;
   const alto = contenedor.clientHeight;
@@ -1001,6 +1002,7 @@ export function iniciarGemelo(contenedor) {
 }
 
 /** Recibe la lectura actual del servidor y la refleja en el gemelo. */
+// [OBJETIVO 5] El gemelo refleja el peso, el gas y el estado reales del ESP32.
 export function actualizarGemelo({ peso = 0, gas = 0, estado = "ESPERA", fruta = "—" }) {
   gemelo.objetivo.peso = Math.max(0, Number(peso) || 0);
   gemelo.objetivo.gas = Math.max(0, Number(gas) || 0);
@@ -1043,7 +1045,7 @@ export function colocarFruta(tipoFruta, porcentajeManchas = 0, estado = "FRESCA"
 /** Efecto visual de cada comando remoto. */
 export function animarComando(comando) {
   const tiempo = gemelo.reloj.elapsedTime;
-  if (comando === "tara") gemelo.efectoTara = 1;
+  if (comando === "tara" || comando === "quitar_tara") gemelo.efectoTara = 1;
   if (comando === "buzzer") gemelo.efectoBuzzer = { fin: tiempo + 1.6 };
   if (comando === "probar_led") gemelo.efectoLed = { tipo: "prueba", inicio: tiempo, fin: tiempo + 2 };
   if (comando === "reiniciar_alerta") gemelo.efectoLed = { tipo: "reinicio", inicio: tiempo, fin: tiempo + 1 };

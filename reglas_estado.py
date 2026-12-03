@@ -41,6 +41,7 @@ Reglas (basta con que UN indicador supere su límite para subir de nivel):
 Son parámetros experimentales del prototipo, no límites científicos.
 """
 
+# [CRITERIO 8] Única fuente de verdad: mismos umbrales que la sección 3 del firmware.
 PESO_MINIMO_FRUTA_G = 10
 GAS_LIMITE_FRESCA = 1500
 GAS_LIMITE_MADURA = 2500
@@ -69,6 +70,7 @@ def fruta_madura_se_ve(fruta):
     return fruta == "Banano"
 
 
+# [OBJETIVO 3] [CRITERIO 6] [CRITERIO 8] Reglas FRESCA / MADURA / PODRIDA (en el firmware: clasificarEstado()).
 def diagnosticar_estado(gas_adc, porcentaje_manchas, fruta, peso_gramos=None, porcentaje_moho=0.0):
     """Estado fusionado: gas del MQ-135 + manchas y moho de la cámara (+ fruta)."""
     if peso_gramos is not None and peso_gramos <= PESO_MINIMO_FRUTA_G:

@@ -12,3 +12,5 @@ requests==2.34.2
 python-dotenv==1.2.4
 # Canal en tiempo real con el ESP32 (MQTT)
 paho-mqtt==2.2.0
+# Certificados raíz para conectar MQTT por WebSocket seguro (wss)
+certifi==2026.11.20

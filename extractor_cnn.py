@@ -70,6 +70,7 @@ def preparar_entrada(recorte_bgr):
     return imagen.transpose(2, 0, 1)[np.newaxis].copy()
 
 
+# [OBJETIVO 2] [CRITERIO 11] Transfer learning: MobileNetV2 extrae 1280 características de la foto.
 def extraer_embedding(recorte_bgr):
     """Vector de 1280 números que describe la foto (salida de MobileNetV2 sin su última capa)."""
     entrada = preparar_entrada(recorte_bgr)

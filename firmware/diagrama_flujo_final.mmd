@@ -27,7 +27,7 @@ flowchart TD
         M4 --> H1
         M2 --> R1{¿Llegó mensaje?}
         R1 -- /vision con versión nueva --> R2[Aplicar fruta, % de manchas y % de moho]
-        R1 -- /comandos --> R3[Ejecutar: tara, buzzer, probar_led, reiniciar_alerta]
+        R1 -- /comandos --> R3[Ejecutar: tara, quitar_tara, buzzer, probar_led, reiniciar_alerta]
         R1 -- No --> H1
         R2 --> H1
         R3 --> H1

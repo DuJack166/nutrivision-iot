@@ -43,7 +43,7 @@ de manchas quedaba como MADURA y una manzana con 11 % también.
     Al descomprimir el ZIP de Kaggle quedó una copia idéntica duplicada.
 
 Resultado:
-    static/dataset/*.png   -> 135 fotos redimensionadas (máx. 400 px).
+    static/dataset/*.png   -> 105 fotos redimensionadas (máx. 400 px).
     datos_dataset.json     -> metadata de cada foto (fruta, estado, peso, gas...).
 """
 
@@ -233,6 +233,7 @@ def guardar_foto_redimensionada(archivo_origen, archivo_destino):
     cv2.imwrite(str(archivo_destino), imagen)
 
 
+# [OBJETIVO 2] [OBJETIVO 5] Selecciona y etiqueta las 105 fotos de prueba de la galería.
 def main():
     generador_aleatorio = random.Random(SEMILLA)
 
