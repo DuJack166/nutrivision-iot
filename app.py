@@ -1032,16 +1032,25 @@ def ciclo_vigilante():
         time.sleep(SEGUNDOS_CICLO_VIGILANTE)
 
 
-_servicios_iniciados = False
+# PID del proceso donde ya arrancaron los servicios. ¿Por qué el PID y no un
+# simple True/False? En Render, gunicorn puede cargar la app en un proceso y
+# luego COPIARLO (fork) para atender la web: los hilos no pasan a la copia.
+# Con el PID, la copia detecta que le faltan y los arranca de nuevo.
+_pid_servicios = None
+_candado_servicios = Lock()
 
 
 # [OBJETIVO GENERAL] Aquí se une todo: canal MQTT + bot de Telegram + vigilante.
 def iniciar_servicios_de_fondo():
     """Arranca MQTT, el bot de Telegram y el vigilante (una sola vez)."""
-    global _servicios_iniciados
-    if _servicios_iniciados or os.getenv("NUTRIVISION_SIN_HILOS") == "1":
+    global _pid_servicios
+    if os.getenv("NUTRIVISION_SIN_HILOS") == "1":
         return
-    _servicios_iniciados = True
+    with _candado_servicios:
+        if _pid_servicios == os.getpid():
+            return
+        _pid_servicios = os.getpid()
+    print(f"[SISTEMA] Iniciando MQTT, bot de Telegram y vigilante (proceso {os.getpid()}).")
     canal_mqtt.iniciar_canal_mqtt(al_recibir_telemetria_mqtt, al_recibir_alerta_mqtt, al_cambiar_presencia_mqtt)
     bot_telegram.iniciar_bot({
         "obtener_estado": estado_para_telegram,
@@ -1055,11 +1064,16 @@ def iniciar_servicios_de_fondo():
     threading.Thread(target=ciclo_vigilante, name="vigilante", daemon=True).start()
 
 
-# gunicorn importa este módulo (app:app) y Flask local lo ejecuta: en ambos
-# casos los servicios de fondo arrancan aquí, una sola vez por proceso.
-iniciar_servicios_de_fondo()
+@app.before_request
+def asegurar_servicios_de_fondo():
+    """Los servicios arrancan con la primera petición, DENTRO del proceso que
+    atiende la web (en Render, el healthcheck /api/metricas la hace solo).
+    Después de la primera vez, esta comprobación no cuesta nada."""
+    if _pid_servicios != os.getpid():
+        iniciar_servicios_de_fondo()
 
 
 if __name__ == "__main__":
+    iniciar_servicios_de_fondo()
     puerto = int(os.environ.get("PORT", 5050))
     app.run(host="0.0.0.0", port=puerto, debug=False, threaded=True)

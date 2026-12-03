@@ -812,8 +812,11 @@ def iniciar_bot(acciones):
         colocar_fruta_aleatoria()   -> analiza una muestra del dataset
         cambiar_modo(modo)
     """
-    if _estado_bot["iniciado"]:
+    # Por PID (no True/False): si el proceso es una copia (fork), los hilos
+    # del bot no existen en ella y se deben arrancar de nuevo.
+    if _estado_bot.get("pid") == os.getpid():
         return
+    _estado_bot["pid"] = os.getpid()
     _estado_bot["iniciado"] = True
     _acciones.update(acciones)
     if not configurado():

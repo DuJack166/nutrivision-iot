@@ -81,6 +81,7 @@ _funciones = {}
 # Último mensaje de visión: se vuelve a publicar cada vez que el servidor se
 # (re)conecta al broker, para que el ESP32 nunca se quede con una fruta vieja.
 _ultima_vision = None
+_pid_cliente = None
 
 
 def mqtt_disponible():
@@ -155,9 +156,13 @@ def iniciar_canal_mqtt(al_recibir_telemetria, al_recibir_alerta, al_cambiar_pres
     Conecta el servidor al broker en un hilo de fondo (no bloquea Flask).
     Recibe las funciones de app.py que procesan cada tipo de mensaje.
     """
-    global _cliente
-    if not mqtt_disponible() or _cliente is not None:
+    global _cliente, _pid_cliente
+    # Por PID: si el proceso es una copia (fork) del que creó el cliente, el
+    # hilo de red no existe en la copia y hay que crear un cliente nuevo.
+    if not mqtt_disponible() or (_cliente is not None and _pid_cliente == os.getpid()):
         return
+    _pid_cliente = os.getpid()
+    _conectado.clear()
     _funciones.update(
         telemetria=al_recibir_telemetria, alerta=al_recibir_alerta, presencia=al_cambiar_presencia,
     )
