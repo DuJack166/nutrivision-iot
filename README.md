@@ -30,12 +30,14 @@ proyecto de lab digital/
 │
 ├── motor_vision.py            ── Visión artificial e IA ───────────────────
 ├── extractor_cnn.py           MobileNetV2 (transfer learning)
+├── aislador_fruta.py          aísla la fruta del fondo en fotos reales (YOLOX + GrabCut)
 ├── entrenar_modelo.py         entrena la red neuronal (MLPClassifier)
 ├── preparar_dataset.py        selecciona y etiqueta las 105 fotos de prueba
 ├── modelo_frutas.joblib       red neuronal ya entrenada
 ├── metricas_modelo.json       métricas reales del entrenamiento
 ├── datos_dataset.json         etiquetas de las 105 fotos de prueba
 ├── modelos/mobilenetv2.onnx   red preentrenada (ImageNet)
+├── modelos/yolox_coco.onnx    detector de objetos preentrenado (COCO)
 │
 ├── templates/index.html       ── Interfaz web ───────────────────────────────
 ├── static/js/app.js           lógica de la página
@@ -86,6 +88,7 @@ Aparecen todos los archivos y líneas donde se cumple ese objetivo o se aplicó 
 | `[CRITERIO 10]` | **Una alerta por evento** (antispam) | Evita llenar Telegram de mensajes mientras la fruta sigue en la báscula | `.ino` → `calcularNutrientesYEstado()` |
 | `[CRITERIO 11]` | **Transfer learning** + comité de 5 redes | Pasó de 95,24 % (v1) a 100 % (v3) en 105 fotos no vistas | `extractor_cnn.py`, `entrenar_modelo.py` → `crear_modelo()` |
 | `[CRITERIO 12]` | **Adaptaciones eléctricas** para el hardware real | Divisor 10 kΩ/18 kΩ (5 V → 3,21 V), 220 Ω en el LED, 2N2222 en el buzzer | `.ino` → sección 2 PINES |
+| `[CRITERIO 13]` | **Aislar la fruta antes de analizar** fotos reales (YOLOX + GrabCut) | El modelo se entrenó con fondo blanco; con fondo ruidoso todo salía PODRIDA (cambio de dominio) | `aislador_fruta.py` → `aislar_fruta()`; `app.py` → `analizar_muestra()` |
 
 ## 3. Cómo ejecutarlo
 
@@ -108,6 +111,7 @@ Aparecen todos los archivos y líneas donde se cumple ese objetivo o se aplicó 
 | Exactitud de la fruta (105 fotos no vistas) | **100 %** (v1: 95,24 % · v2: 97,14 %) |
 | Exactitud del estado (FRESCA / MADURA / PODRIDA) | **100 %** en el dataset de prueba |
 | Fotos de entrenamiento | 17 253 (686 excluidas por fuga de datos y 100 por ser fotos gemelas) |
+| Fotos con fondo ruidoso (420 sintéticas) | fruta **97,4 %** · estado **93,8 %** (sin aislar: 31 % · 15 %) |
 | Latencia de un comando (MQTT) | ~0,2 s (antes con HTTP: 2–3 s) |
 
 Las cifras salen de `metricas_modelo.json`, generado por `entrenar_modelo.py`.

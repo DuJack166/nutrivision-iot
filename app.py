@@ -42,6 +42,7 @@ from hmac import compare_digest
 from pathlib import Path
 from threading import Lock
 
+import cv2
 import joblib
 import numpy as np
 from dotenv import load_dotenv
@@ -51,7 +52,8 @@ load_dotenv(Path(__file__).resolve().parent / ".env")  # antes de importar el bo
 
 import bot_telegram
 import canal_mqtt
-from motor_vision import analizar_imagen
+from aislador_fruta import aislar_fruta
+from motor_vision import analizar_imagen, cargar_imagen_bgr
 from reglas_estado import (
     DESCRIPCION_ESTADO, GAS_LIMITE_FRESCA, GAS_LIMITE_MADURA, PESO_MINIMO_FRUTA_G,
     diagnosticar_estado, diagnosticar_estado_solo_vision,
@@ -75,6 +77,9 @@ SEGUNDOS_ESTABILIDAD_REPORTE = 2.0 # el estado debe mantenerse 2 s antes de avis
 SEGUNDOS_CICLO_VIGILANTE = 0.5
 SEGUNDOS_VIGENCIA_COMANDO = 10     # un comando no entregado en 10 s caduca
 SEGUNDOS_ENTRE_LECTURAS_LAB = 1.0  # una lectura simulada por segundo
+# Fotos reales: si el detector YOLOX está así de seguro y no coincide con la
+# red neuronal, se confía en el detector (vio la foto completa, con contexto).
+CONFIANZA_DETECTOR_PARA_DECIDIR = 0.60
 TAMANO_HISTORIAL = 120             # puntos guardados para las gráficas
 PUNTOS_HISTORIAL_RESPUESTA = 60    # puntos enviados al navegador
 
@@ -300,6 +305,12 @@ def aplicar_lectura_en_vivo(analisis_copia):
     return analisis_copia
 
 
+def imagen_a_base64(imagen_bgr):
+    """Codifica una imagen OpenCV como JPEG en base64 (para enviarla en el JSON)."""
+    _, buffer = cv2.imencode(".jpg", imagen_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return base64.b64encode(buffer.tobytes()).decode("ascii")
+
+
 # [OBJETIVO 2] [CRITERIO 2] La visión corre en el SERVIDOR: MobileNetV2 no cabe en los 520 KB del ESP32.
 def analizar_muestra(origen_imagen, muestra=None):
     """
@@ -307,7 +318,17 @@ def analizar_muestra(origen_imagen, muestra=None):
         1. motor_vision: segmentación, % de manchas y características.
         2. Red neuronal: qué fruta es y con qué confianza.
     Si la foto viene del dataset, también compara contra la etiqueta real.
+
+    Fotos del usuario (cámara o archivo): antes se AÍSLA la fruta del fondo
+    (aislador_fruta.py: YOLOX + GrabCut) y se pega sobre blanco, para que el
+    análisis vea lo mismo que vio al entrenar. Las fotos del dataset no pasan
+    por este paso: ya están sobre fondo blanco.
     """
+    aislamiento = None
+    if muestra is None:
+        aislamiento = aislar_fruta(cargar_imagen_bgr(origen_imagen))
+        origen_imagen = aislamiento["imagen_aislada"]
+
     resultado_vision = analizar_imagen(origen_imagen)
     if not resultado_vision["segmentacion_valida"]:
         raise ValueError(
@@ -316,12 +337,18 @@ def analizar_muestra(origen_imagen, muestra=None):
         )
 
     fruta_predicha, probabilidades = predecir_fruta(resultado_vision["caracteristicas"])
+    fuente_fruta = "red_neuronal"
+    if (aislamiento and aislamiento["fruta_detector"]
+            and aislamiento["confianza_detector"] >= CONFIANZA_DETECTOR_PARA_DECIDIR
+            and aislamiento["fruta_detector"] != fruta_predicha):
+        fruta_predicha, fuente_fruta = aislamiento["fruta_detector"], "detector_yolox"
     manchas = resultado_vision["porcentaje_manchas"]
     moho = resultado_vision["porcentaje_moho"]
 
     analisis = {
         "fruta_predicha": fruta_predicha,
-        "confianza": probabilidades[fruta_predicha],
+        "confianza": aislamiento["confianza_detector"] if fuente_fruta == "detector_yolox" else probabilidades[fruta_predicha],
+        "fuente_fruta": fuente_fruta,
         "probabilidades": probabilidades,
         "porcentaje_manchas": manchas,
         "porcentaje_moho": moho,
@@ -330,7 +357,13 @@ def analizar_muestra(origen_imagen, muestra=None):
         "origen": "dataset" if muestra else "foto_usuario",
         "muestra": None,
         "veredicto_fruta": "SIN REFERENCIA",
+        "metodo_aislamiento": aislamiento["metodo"] if aislamiento else "dataset",
+        "fruta_detector": aislamiento["fruta_detector"] if aislamiento else None,
+        "confianza_detector": aislamiento["confianza_detector"] if aislamiento else 0.0,
     }
+    if aislamiento and aislamiento["imagen_deteccion"] is not None:
+        # Foto original con la caja del detector y la silueta: se muestra en la web.
+        analisis["imagen_original_base64"] = imagen_a_base64(aislamiento["imagen_deteccion"])
     if muestra:
         analisis["muestra"] = muestra
         analisis["veredicto_fruta"] = "ACIERTO" if fruta_predicha == muestra["fruta"] else "ERROR"
@@ -718,8 +751,10 @@ def analizar_foto_subida():
     except ValueError as error:
         return respuesta_error(str(error))
 
-    # La foto subida se muestra en la web tal cual (sin anotar) para comparar.
-    analisis["imagen_original_base64"] = base64.b64encode(contenido).decode("ascii")
+    # La foto subida se muestra en la web para comparar: con la caja del
+    # detector si se aisló la fruta, o tal cual si ya tenía fondo claro.
+    if "imagen_original_base64" not in analisis:
+        analisis["imagen_original_base64"] = base64.b64encode(contenido).decode("ascii")
 
     with candado_estado:
         estado_sistema["muestra_colocada"] = None

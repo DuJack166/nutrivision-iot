@@ -487,10 +487,22 @@ function pintarAnalisis(analisis, esNuevo = true) {
   const fotoMascara = $("#foto-mascara");
   fotoMascara.src = `data:image/png;base64,${analisis.imagen_anotada_base64}`;
   fotoMascara.classList.add("visible");
-  $(".tarjeta-comparacion figure figcaption").textContent = muestra ? `Foto real del dataset · #${muestra.id}` : "Foto subida por el usuario";
+  $(".tarjeta-comparacion figure figcaption").textContent = muestra ? `Foto real del dataset · #${muestra.id}` : describirAislamiento(analisis);
   $("#origen-analisis").textContent = muestra ? `Muestra ${muestra.id} · ${muestra.archivo_origen.slice(0, 34)}` : "Foto propia";
   // El aspecto de la fruta 3D sigue lo que VE la cámara (estado por manchas).
   colocarFruta(analisis.fruta_predicha, analisis.porcentaje_manchas, analisis.estado_por_vision, analisis.porcentaje_moho);
+}
+
+/** Cómo se separó la fruta del fondo en una foto propia (aislador_fruta.py). */
+function describirAislamiento(analisis) {
+  const detector = analisis.fruta_detector
+    ? `detector YOLOX (${analisis.fruta_detector} ${porcentaje(analisis.confianza_detector)})`
+    : "";
+  switch (analisis.metodo_aislamiento) {
+    case "detector+grabcut": return `Fruta aislada con ${detector} + GrabCut`;
+    case "grabcut_central": return "Fruta aislada con GrabCut (centro de la foto)";
+    default: return "Foto propia sobre fondo claro";
+  }
 }
 
 /** Datos numéricos y veredictos (se refrescan en cada consulta). */
